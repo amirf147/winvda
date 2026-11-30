@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Amir Farhadi
+"""Internal backend adapter package for WinVDA."""
+
+from winvda._backends.desktop import ComDesktopBackend, resolve_desktop_uuid
+from winvda._backends.pinning import ComPinningBackend
+from winvda._backends.protocols import DesktopBackend, DesktopTarget, PinningBackend
+from winvda._backends.views import ComViewService, normalize_base_app_id
+
+__all__ = [
+    "ComDesktopBackend",
+    "ComPinningBackend",
+    "ComViewService",
+    "DesktopBackend",
+    "DesktopTarget",
+    "PinningBackend",
+    "normalize_base_app_id",
+    "resolve_desktop_uuid",
+]

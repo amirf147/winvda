@@ -31,6 +31,7 @@ E_ACCESSDENIED = 0x80070005
 E_ELEMENTNOTFOUND = 0x80070490
 REGDB_E_CLASSNOTREG = 0x80040154
 CO_E_SERVER_EXEC_FAILURE = 0x80080005
+RPC_E_CHANGED_MODE = 0x80010106
 RPC_E_DISCONNECTED = 0x80010108
 RPC_E_WRONG_THREAD = 0x8001010E
 RPC_S_SERVER_UNAVAILABLE = 0x800706BA
@@ -43,10 +44,53 @@ SHELL_UNAVAILABLE_HRESULTS = {
     REGDB_E_CLASSNOTREG,
 }
 
+
+class GUID(ctypes.Structure):
+    """Win32 GUID representation."""
+
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", wintypes.BYTE * 8),
+    ]
+
+
 # Native DLL loads
 ole32 = ctypes.windll.ole32
 user32 = ctypes.windll.user32
 combase = getattr(ctypes.windll, "combase", ole32)
+
+# Explicit Win32 / COM function signatures (prevents 64-bit HWND truncation and OverflowError)
+ole32.CoInitializeEx.argtypes = [c_void_p, wintypes.DWORD]
+ole32.CoInitializeEx.restype = HRESULT
+
+ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(GUID),
+    c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(GUID),
+    ctypes.POINTER(c_void_p),
+]
+ole32.CoCreateInstance.restype = HRESULT
+
+ole32.CoUninitialize.argtypes = []
+ole32.CoUninitialize.restype = None
+
+ole32.CoTaskMemFree.argtypes = [c_void_p]
+ole32.CoTaskMemFree.restype = None
+
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
 
 # Windows Runtime String APIs
 _WindowsGetStringRawBuffer = getattr(combase, "WindowsGetStringRawBuffer", None)
@@ -69,17 +113,6 @@ if _WindowsCreateString:
     ]
 
 
-class GUID(ctypes.Structure):
-    """Win32 GUID representation."""
-
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", wintypes.BYTE * 8),
-    ]
-
-
 def py_uuid_to_guid(u: uuid.UUID) -> GUID:
     """Convert Python UUID to ctypes GUID."""
     fields = u.fields
@@ -92,10 +125,13 @@ def guid_to_py_uuid(g: GUID) -> uuid.UUID:
     return uuid.UUID(bytes_le=bytes(g))
 
 
-def check_hresult(hr: int, context: Optional[str] = None) -> None:
-    """Validate COM HRESULT and raise appropriate library exceptions."""
-    if hr >= 0:
-        return
+def is_hresult_success(hr: int) -> bool:
+    """Return True if a signed or unsigned 32-bit COM HRESULT indicates success."""
+    return ((hr & 0xFFFFFFFF) & 0x80000000) == 0
+
+
+def raise_if_shell_unavailable(hr: int, context: Optional[str] = None) -> None:
+    """Raise ShellUnavailableError if HRESULT indicates an Explorer/RPC transport failure."""
     unsigned_hr = hr & 0xFFFFFFFF
     if unsigned_hr in SHELL_UNAVAILABLE_HRESULTS:
         raise ShellUnavailableError(
@@ -103,7 +139,14 @@ def check_hresult(hr: int, context: Optional[str] = None) -> None:
             "Windows Shell (explorer.exe) is unavailable or restarting",
             context,
         )
-    raise VdaComError(unsigned_hr, "COM call returned error", context)
+
+
+def check_hresult(hr: int, context: Optional[str] = None) -> None:
+    """Validate COM HRESULT and raise appropriate library exceptions."""
+    if is_hresult_success(hr):
+        return
+    raise_if_shell_unavailable(hr, context)
+    raise VdaComError(hr & 0xFFFFFFFF, "COM call returned error", context)
 
 
 def call_vtable(ptr: c_void_p, slot: int, restype: Any, argtypes: list, *args: Any) -> Any:
@@ -135,14 +178,17 @@ def safe_release(ptr: Optional[c_void_p]) -> None:
 
 def read_hstring(hstr: c_void_p) -> str:
     """Read a Windows HSTRING into a Python str and free the handle."""
-    if not hstr or not _WindowsGetStringRawBuffer:
+    if not hstr or not getattr(hstr, "value", None):
         return ""
-    length = wintypes.UINT()
-    raw = _WindowsGetStringRawBuffer(hstr, byref(length))
-    val = raw if raw else ""
-    if _WindowsDeleteString:
-        _WindowsDeleteString(hstr)
-    return val
+    try:
+        if not _WindowsGetStringRawBuffer:
+            return ""
+        length = wintypes.UINT()
+        raw = _WindowsGetStringRawBuffer(hstr, byref(length))
+        return raw if raw else ""
+    finally:
+        if _WindowsDeleteString:
+            _WindowsDeleteString(hstr)
 
 
 def create_hstring(text: str) -> c_void_p:
@@ -173,11 +219,7 @@ def get_window_title(hwnd: int) -> str:
     return buf.value
 
 
-# Foreground window API
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.GetForegroundWindow.argtypes = []
-
-
 def get_foreground_window() -> int:
     """Retrieve handle to active foreground window via Win32 GetForegroundWindow."""
-    return user32.GetForegroundWindow()
+    hwnd = user32.GetForegroundWindow()
+    return int(hwnd) if hwnd else 0

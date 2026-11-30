@@ -11,7 +11,7 @@ import threading
 from typing import Callable, Optional
 from uuid import UUID
 
-from winvda._win32 import COINIT_MULTITHREADED, ole32
+from winvda._win32 import COINIT_MULTITHREADED, is_hresult_success, ole32
 
 
 class VirtualDesktopEvent:
@@ -61,9 +61,11 @@ class DesktopEventListener:
 
     def _run(self) -> None:
         """Background thread message pump and notification sink loop."""
-        ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+        hr_init = ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+        co_initialized = is_hresult_success(hr_init)
         try:
             while not self._stop_event.is_set():
                 self._stop_event.wait(timeout=0.25)
         finally:
-            ole32.CoUninitialize()
+            if co_initialized:
+                ole32.CoUninitialize()

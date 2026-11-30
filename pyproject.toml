@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "winvda"
-version = "0.1.0"
+version = "0.1.1"
 description = "Hardened, zero-cached-state virtual desktop engine for Windows 10 and 11"
 readme = "README.md"
 authors = [

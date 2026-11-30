@@ -4,19 +4,49 @@
 
 `winvda` is a lightweight, zero-dependency Python library for querying, switching, and manipulating Windows 10 and 11 Virtual Desktops.
 
-It replaces the legacy `pyvda` library by eliminating stateful COM proxy caching, cross-apartment thread violations, and unhandled `~Wh~` sub-AUMID application pinning failures.
+It replaces legacy stateful wrappers by eliminating cached COM proxies, cross-apartment thread violations, and unhandled `~Wh~` sub-AUMID application pinning failures.
 
 ---
 
-## 2. Core Architectural Principles
+## 2. Target Quality Attributes
 
-### 2.1 Zero-Cached-State (Call-Scoped Transient Invocation)
-Long-running out-of-process COM interface pointers to `explorer.exe` (`IVirtualDesktopManagerInternal`, `IApplicationView`, `IVirtualDesktopPinnedApps`) are never cached in persistent Python instances.
-* Every operation executes inside a call-scoped worker on a dedicated Multithreaded Apartment (MTA) thread.
-* The worker acquires fresh interface pointers via `IServiceProvider::QueryService`, invokes the requested atomic method, and releases pointers immediately.
-* When `explorer.exe` restarts, the next call automatically binds to the new process instance without dead proxy stubs (`RPC_S_SERVER_UNAVAILABLE`).
+`winvda` wraps undocumented, out-of-process Windows Shell COM interfaces (`explorer.exe` / `twinui.pcshell.dll`) for long-running automation hosts such as voice-control engines (Caster, Talon) and window managers. Design decisions optimize for six primary attributes:
 
-### 2.2 Stateless Immutable Value Objects
+| Attribute | Engineering Invariant |
+| :--- | :--- |
+| **Fault Tolerance** | Zero-cached-state call-scoped COM sessions; automatic recovery across `explorer.exe` restarts; deterministic RAII release of `IUnknown`, `HSTRING`, and `CoTaskMem` allocations; typed error boundaries (`ShellUnavailableError`, `VdaComError`). |
+| **Forward Compatibility** | Ordered IID negotiation against live `IServiceProvider::QueryService` responses rather than blind major-build assumptions, allowing cumulative Update Build Revision (UBR) interface rotations to bind safely without code changes when an existing schema matches. |
+| **Modularity** | Strict layer separation between Win32/COM primitives (`_win32.py`, `_com.py`), build-aware COM adapters (`_vtables.py`, `_backends/`), domain services (`engine.py`, `pinning.py`), and the public API/CLI (`__init__.py`, `__main__.py`). Domain modules contain zero raw vtable slot indices or ABI flags. |
+| **Extensibility** | New OS build schemas register declaratively in `_vtables.py`. New Shell COM capabilities (such as Snap Groups or `IVirtualDesktopNotification` sinks) plug in as isolated backend adapters reusing `ComSession` and `ComViewService` without modifying desktop or pinning code. |
+| **Testability** | Backend protocols allow deterministic unit testing of every Windows build profile (Windows 10 through Windows 11 24H2+), IID negotiation fallbacks, and mid-call COM failure cleanup in CI without multi-OS VMs. |
+| **Zero-Dependency Simplicity** | Pure Python standard library (`ctypes`, `winreg`), low call latency (< 0.05 ms per operation), frozen immutable value objects (`VirtualDesktop`, `WindowView`), and full static typing (`py.typed`). |
+
+---
+
+## 3. Layered Architecture
+
+```text
++-------------------------------------------------------------------+
+| Public Facade & CLI (winvda/__init__.py, winvda/__main__.py)      |
++-------------------------------------------------------------------+
+| Domain Services (winvda/engine.py, winvda/pinning.py)             |
+|   - Input normalization, value objects, single-session workflows  |
++-------------------------------------------------------------------+
+| Build-Aware Backend Adapters (winvda/_backends/, winvda/_vtables) |
+|   - Declarative build/UBR schemas & IID negotiation               |
+|   - ComDesktopBackend, ComViewService, ComPinningBackend          |
++-------------------------------------------------------------------+
+| COM & Win32 Primitives (winvda/_com.py, winvda/_win32.py)         |
+|   - ComSession, ComPtr, HString, CoTaskMem cleanup, vtable calls  |
++-------------------------------------------------------------------+
+```
+
+### 3.1 Zero-Cached-State (Call-Scoped Transient Invocation)
+Out-of-process COM interface pointers to `explorer.exe` (`IVirtualDesktopManagerInternal`, `IApplicationView`, `IVirtualDesktopPinnedApps`) are never persisted across function calls.
+* Every public operation executes inside a single call-scoped `ComSession` joining the Multithreaded Apartment (`COINIT_MULTITHREADED`) or safely reusing an existing caller STA (`RPC_E_CHANGED_MODE`).
+* Only the resolved stateless `BuildVtableConfig` metadata descriptor (pure Python data, zero COM pointers) may be cached across calls. If `explorer.exe` restarts or changes schema, the next call binds fresh pointers or renegotiates automatically.
+
+### 3.2 Stateless Immutable Value Objects
 Domain entities are modeled as frozen dataclasses:
 ```python
 @dataclass(frozen=True)
@@ -36,35 +66,35 @@ class WindowView:
     is_pinned: bool
     is_app_pinned: bool
 ```
-Value objects contain zero COM pointers. They can cross thread boundaries safely and serialize directly to JSON.
+Value objects contain zero COM pointers. They cross thread boundaries safely and serialize directly to JSON.
 
-### 2.3 Task View Parity Pinning
-Modern hosted applications (Windows Terminal, VS Code, Slack) assign dynamic sub-AUMIDs (`<Package>!App~Wh~w<HEX_HWND>`) to secondary windows.
-* `winvda` parses and normalizes the canonical package identity (`base_app_id`).
-* Pinning an application registers the base identity in the Windows Shell pinned database while calling `PinView` individually on active sub-windows, matching the native Task View execution path in `twinui.pcshell.dll`.
-
----
-
-## 3. Windows OS Build Support Matrix
-
-| Build Range | Windows Release | Manager Service GUID | Key Vtable Changes |
-| :--- | :--- | :--- | :--- |
-| **10240 - 14392** | Windows 10 1507 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Initial 10-method layout. |
-| **14393 - 17762** | Windows 10 1607 - 1809 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Added `GetAdjacentDesktop`. |
-| **19041 - 20230** | Windows 10 2004 - 21H2 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Slot 9 `SwitchDesktop`. |
-| **20231 - 21312** | Windows 10 Preview | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Added HWND parameters to `GetCurrentDesktop`. |
-| **21313 - 22448** | Windows 10/11 Preview | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Added wallpaper and desktop name APIs. |
-| **22000** | Windows 11 21H2 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Desktop naming, custom wallpapers. |
-| **22621 - 22630** | Windows 11 22H2 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | `SwitchDesktop(IVirtualDesktop*)` without HWND. |
-| **22631 - 26099** | Windows 11 23H2 | `{C5E0CDCA-22AC-4E2F-A0AD-4D12E9A7F275}` | Added remote desktop support. |
-| **26100+** | Windows 11 24H2 | `{0F3A72B0-4566-487E-9A33-4ED302F6D6CE}` | Updated manager GUID and method slots. |
+### 3.3 Task View Parity Pinning
+Modern hosted applications (Windows Terminal, VS Code, Electron apps) assign dynamic sub-AUMIDs (`<Package>!App~Wh~w<HEX_HWND>`) to secondary windows.
+* `winvda` strips `~Wh~` tokens to derive the canonical package identity (`base_app_id`).
+* Pinning an application registers `base_app_id` via `IVirtualDesktopPinnedApps::PinAppID` and enumerates active sibling views via `ComViewService` to invoke `PinView` on each matching sub-window, matching `twinui.pcshell.dll`.
 
 ---
 
-## 4. Error Taxonomy
+## 4. Windows OS Build Support Matrix
+
+All schemas query `IServiceProvider::QueryService` with service CLSID `{C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B}` (`CLSID_VirtualDesktopManagerInternal`) and negotiate the exact Manager IID exposed by the active `explorer.exe` instance. `(build, ubr)` is used to rank the fast-path candidate first; `E_NOINTERFACE` falls through to remaining compatible schemas.
+
+| Build / UBR Tier | Windows Release | Manager IID (`IVirtualDesktopManagerInternal*`) | Desktop IID (`IVirtualDesktop*`) | Key ABI Characteristics |
+| :--- | :--- | :--- | :--- | :--- |
+| **14393 - 19040** | Windows 10 1607 - 1909 (v1 fallback) | `{F31574D6-B682-4CDC-BD56-1827860ABEC6}` | `{FF72FFDD-BE7E-43FC-9C03-AD81681E88E4}` | No `GetName` or `SetName` methods; `FindDesktop` at slot 12. Note: `IApplicationView` / pinning IIDs require Windows 10 1809+ (Build `17763+`). |
+| **19041 - 21999** | Windows 10 2004 - 22H2 / Server 2022 (v2) | `{0F3A72B0-4566-487E-9A33-4ED302F6D6CE}` | `{31EBDE3F-6EC3-4CBD-B9FB-0EF6D09B41F4}` | `IVirtualDesktopManagerInternal2` (`SetName` slot 14) and `IVirtualDesktop2` (`GetName` slot 5). |
+| **22000 - 22621 (< .2215)** | Windows 11 21H2 / Early 22H2 | `{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}` | `{536D3495-B208-4CC9-AE26-DE8111275BF8}` | Monitor `HWND` parameter on `GetCount`, `GetCurrentDesktop`, `GetDesktops`, `SwitchDesktop`, `CreateDesktop`; `GetAllCurrentDesktops` at slot 7 shifts `GetDesktops` to 8 and `SetName` to 16; `GetName` slot 6. |
+| **22621 (>= .2215)** | Windows 11 22H2 (KB5029351+) | `{A3175F2D-239C-4BD2-8AA0-EEBA8B0B138E}` | `{3F07F4BE-B107-441A-AF0F-39D82529072C}` | Monitor `HWND` parameter removed; `CreateDesktop` slot 10, `SetName` slot 15, `GetName` slot 5. |
+| **22631 (< .3085)** | Windows 11 23H2 (Pre-KB5034765) | `{4970BA3D-FD4E-4647-BEA3-D89076EF4B9C}` | `{3F07F4BE-B107-441A-AF0F-39D82529072C}` | Same slot layout as `22621` (>= .2215) with rotated Manager IID. |
+| **22631 (>= .3085) / 26100+** | Windows 11 23H2 (KB5034765+) & 24H2+ | `{53F5CA0B-158F-4124-900C-057158060B27}` | `{3F07F4BE-B107-441A-AF0F-39D82529072C}` | Added `SwitchDesktopAndMoveForegroundView` at slot 10, shifting `CreateDesktop` to 11, `RemoveDesktop` to 13, `FindDesktop` to 14, `SetName` to 16. |
+
+---
+
+## 5. Error Taxonomy
 
 * `VdaError`: Base exception for all library errors.
-* `ShellUnavailableError`: Raised when `explorer.exe` is restarting or its COM ALPC port is unavailable.
-* `DesktopNotFoundError`: Raised when an index or UUID does not map to an existing desktop.
-* `WindowNotFoundError`: Raised when an HWND is invalid or cannot be inspected.
-* `UnsupportedBuildError`: Raised on non-Windows platforms or unmapped build tiers.
+* `VdaComError`: Base COM invocation error carrying HRESULT and operation context.
+* `ShellUnavailableError`: Subclass of `VdaComError` raised when `explorer.exe` is restarting or its COM ALPC port is unavailable.
+* `DesktopNotFoundError`: Raised when an index, name, or UUID does not map to an existing desktop.
+* `WindowNotFoundError`: Raised when an `HWND` is invalid, destroyed, or has no shell view.
+* `UnsupportedBuildError`: Raised on non-Windows platforms, unsupported operations on legacy schemas, or when no registered COM schema matches the active shell.

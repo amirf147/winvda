@@ -27,6 +27,24 @@ def test_live_sync_pinned_apps():
     assert synced >= 0
 
 
+def test_live_get_window_view_resolves_desktop_id():
+    from uuid import UUID
+
+    hwnd = winvda.get_foreground_window()
+    assert isinstance(hwnd, int)
+    if hwnd:
+        try:
+            view = winvda.get_window_view(hwnd)
+        except winvda.WindowNotFoundError:
+            return
+        assert view.hwnd == hwnd
+        # If the foreground window is a regular non-pinned shell view, desktop_id must resolve via slot 25
+        if not view.is_pinned and view.desktop_id is not None:
+            assert isinstance(view.desktop_id, UUID)
+            desktop_ids = {d.id for d in winvda.get_desktops()}
+            assert view.desktop_id in desktop_ids
+
+
 def test_live_desktop_create_rename_remove():
     initial_count = len(winvda.get_desktops())
 

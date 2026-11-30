@@ -20,7 +20,7 @@
 | **Explorer Crash Immunity** | Crashes with `RPC_S_SERVER_UNAVAILABLE`. Requires manual process restart. | **100% Immune**: Automatically binds to newly spawned Explorer instances. |
 | **Threading & Apartments** | Thread-local manager leaks COM pointers across threads (`RPC_E_WRONG_THREAD`). | **Stateless Value Objects**: Domain objects are frozen dataclasses with zero COM pointers. |
 | **Multi-Window App Pinning** | Fails on secondary Windows Terminal and modern editor windows due to `~Wh~` sub-AUMIDs. | **Task View Parity**: Strips sub-AUMID tokens and pins views individually, matching `twinui.pcshell.dll`. |
-| **Runtime Dependencies** | Requires `comtypes`. | **Zero external dependencies**: Pure standard library `ctypes`. |
+| **Runtime Dependencies** | Requires `comtypes`. | **Zero external dependencies**: Pure standard library (`ctypes`, `winreg`). |
 
 ---
 

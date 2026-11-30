@@ -5,7 +5,7 @@
 import sys
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from winvda._win32 import GUID, py_uuid_to_guid
 from winvda.errors import UnsupportedBuildError
@@ -25,6 +25,39 @@ IID_IVirtualDesktopNotificationService = py_uuid_to_guid(uuid.UUID("{0CD45E71-52
 
 
 @dataclass(frozen=True)
+class ApplicationViewCollectionSlots:
+    """Vtable slot indices for IApplicationViewCollection."""
+
+    get_views_by_z_order: int = 4
+    get_view_for_hwnd: int = 6
+
+
+@dataclass(frozen=True)
+class ApplicationViewSlots:
+    """Vtable slot indices for IApplicationView (inherits IInspectable, slots 0..5)."""
+
+    get_app_user_model_id: int = 17
+    get_virtual_desktop_id: int = 25
+
+
+@dataclass(frozen=True)
+class PinnedAppsSlots:
+    """Vtable slot indices for IVirtualDesktopPinnedApps."""
+
+    is_app_id_pinned: int = 3
+    pin_app_id: int = 4
+    unpin_app_id: int = 5
+    is_view_pinned: int = 6
+    pin_view: int = 7
+    unpin_view: int = 8
+
+
+APP_VIEW_COLLECTION_SLOTS = ApplicationViewCollectionSlots()
+APP_VIEW_SLOTS = ApplicationViewSlots()
+PINNED_APPS_SLOTS = PinnedAppsSlots()
+
+
+@dataclass(frozen=True)
 class BuildVtableConfig:
     """Vtable slot indices and interface GUIDs for a specific Windows build tier."""
 
@@ -35,7 +68,7 @@ class BuildVtableConfig:
     manager_iid: GUID
     desktop_iid: GUID
 
-    # Manager slots (IVirtualDesktopManagerInternal)
+    # Manager slots (IVirtualDesktopManagerInternal / IVirtualDesktopManagerInternal2)
     slot_get_count: int
     slot_move_view_to_desktop: int
     slot_get_current_desktop: int
@@ -46,21 +79,26 @@ class BuildVtableConfig:
     slot_find_desktop: int
     slot_set_name: Optional[int]
 
-    # Calling convention flags
+    # Calling convention flags (pre-22H2 Win11 HMONITOR/HWND argument)
     switch_desktop_takes_hwnd: bool
     get_current_takes_hwnd: bool
     get_desktops_takes_hwnd: bool
     create_desktop_takes_hwnd: bool
 
-    # Desktop slots (IVirtualDesktop)
+    # Desktop slots (IVirtualDesktop / IVirtualDesktop2)
     slot_vd_get_id: int
     slot_vd_get_name: Optional[int]
+
+    # Optional UBR and count-parameter metadata
+    ubr_min: int = 0
+    ubr_max: Optional[int] = None
+    get_count_takes_hwnd: bool = False
 
 
 CONFIG_26100 = BuildVtableConfig(
     build_min=26100,
     build_max=99999,
-    name="Windows 11 24H2 / Canary (Build 26100+)",
+    name="Windows 11 23H2 (KB5034765+) / 24H2+ (Build 26100+)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{53F5CA0B-158F-4124-900C-057158060B27}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}")),
     slot_get_count=3,
@@ -101,12 +139,13 @@ CONFIG_22631 = BuildVtableConfig(
     create_desktop_takes_hwnd=False,
     slot_vd_get_id=4,
     slot_vd_get_name=5,
+    ubr_max=3084,
 )
 
 CONFIG_22621 = BuildVtableConfig(
     build_min=22621,
     build_max=22630,
-    name="Windows 11 22H2 (Build 22621)",
+    name="Windows 11 22H2 (Build 22621.2215+)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{A3175F2D-239C-4BD2-8AA0-EEBA8B0B138E}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}")),
     slot_get_count=3,
@@ -124,35 +163,61 @@ CONFIG_22621 = BuildVtableConfig(
     create_desktop_takes_hwnd=False,
     slot_vd_get_id=4,
     slot_vd_get_name=5,
+    ubr_min=2215,
 )
 
 CONFIG_22000 = BuildVtableConfig(
     build_min=22000,
-    build_max=22448,
-    name="Windows 11 21H2 (Build 22000)",
+    build_max=22620,
+    name="Windows 11 21H2 / Early 22H2 (Build 22000)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{536D3495-B208-4CC9-AE26-DE8111275BF8}")),
+    # Slot 7 is GetAllCurrentDesktops(), shifting GetDesktops..SetName by +1 vs later builds
     slot_get_count=3,
     slot_move_view_to_desktop=4,
     slot_get_current_desktop=6,
-    slot_get_desktops=7,
-    slot_switch_desktop=9,
-    slot_create_desktop=10,
-    slot_remove_desktop=12,
-    slot_find_desktop=13,
-    slot_set_name=15,
+    slot_get_desktops=8,
+    slot_switch_desktop=10,
+    slot_create_desktop=11,
+    slot_remove_desktop=13,
+    slot_find_desktop=14,
+    slot_set_name=16,
     switch_desktop_takes_hwnd=True,
     get_current_takes_hwnd=True,
     get_desktops_takes_hwnd=True,
     create_desktop_takes_hwnd=True,
     slot_vd_get_id=4,
     slot_vd_get_name=6,
+    get_count_takes_hwnd=True,
 )
 
 CONFIG_19041 = BuildVtableConfig(
     build_min=19041,
-    build_max=20230,
-    name="Windows 10 2004 - 22H2 (Build 19041)",
+    build_max=21999,
+    name="Windows 10 2004 - 22H2 (Build 19041+ v2)",
+    manager_iid=py_uuid_to_guid(uuid.UUID("{0F3A72B0-4566-487E-9A33-4ED302F6D6CE}")),
+    desktop_iid=py_uuid_to_guid(uuid.UUID("{31EBDE3F-6EC3-4CBD-B9FB-0EF6D09B41F4}")),
+    slot_get_count=3,
+    slot_move_view_to_desktop=4,
+    slot_get_current_desktop=6,
+    slot_get_desktops=7,
+    slot_switch_desktop=9,
+    slot_create_desktop=10,
+    slot_remove_desktop=11,
+    slot_find_desktop=12,
+    slot_set_name=14,
+    switch_desktop_takes_hwnd=False,
+    get_current_takes_hwnd=False,
+    get_desktops_takes_hwnd=False,
+    create_desktop_takes_hwnd=False,
+    slot_vd_get_id=4,
+    slot_vd_get_name=5,
+)
+
+CONFIG_14393 = BuildVtableConfig(
+    build_min=14393,
+    build_max=19040,
+    name="Windows 10 1607 - 1909 (Build 14393 v1)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{F31574D6-B682-4CDC-BD56-1827860ABEC6}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{FF72FFDD-BE7E-43FC-9C03-AD81681E88E4}")),
     slot_get_count=3,
@@ -172,17 +237,71 @@ CONFIG_19041 = BuildVtableConfig(
     slot_vd_get_name=None,
 )
 
-ALL_CONFIGS = [CONFIG_26100, CONFIG_22631, CONFIG_22621, CONFIG_22000, CONFIG_19041]
+ALL_CONFIGS: List[BuildVtableConfig] = [
+    CONFIG_26100,
+    CONFIG_22631,
+    CONFIG_22621,
+    CONFIG_22000,
+    CONFIG_19041,
+    CONFIG_14393,
+]
+
+
+def get_windows_build_and_ubr() -> Tuple[int, int]:
+    """Return the active Windows (build, ubr) tuple from the OS version and registry."""
+    if sys.platform != "win32":
+        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
+
+    build = sys.getwindowsversion().build
+    ubr = 0
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "UBR")
+            if isinstance(val, int) and val >= 0:
+                ubr = val
+    except OSError:
+        ubr = 0
+
+    return (build, ubr)
+
+
+def rank_configs_for_build(build: int, ubr: int = 0) -> List[BuildVtableConfig]:
+    """Order candidate vtable configs for IID negotiation given an OS (build, ubr) hint.
+
+    Index 0 is the fast-path primary schema; remaining entries are ordered fallbacks
+    probed only when IServiceProvider::QueryService returns E_NOINTERFACE.
+    """
+    if build < CONFIG_14393.build_min:
+        raise UnsupportedBuildError(f"Windows build {build} is not supported by winvda")
+
+    if build >= 26100:
+        return [CONFIG_26100, CONFIG_22631, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
+
+    if build >= 22631:
+        if ubr >= 3085:
+            return [CONFIG_26100, CONFIG_22631, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
+        return [CONFIG_22631, CONFIG_26100, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
+
+    if build >= 22621:
+        if 0 < ubr < 2215:
+            return [CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
+        return [CONFIG_22621, CONFIG_22000, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
+
+    if build >= 22000:
+        return [CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
+
+    if build >= 19041:
+        return [CONFIG_19041, CONFIG_14393, CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100]
+
+    return [CONFIG_14393, CONFIG_19041]
 
 
 def get_active_build_config() -> BuildVtableConfig:
-    """Detect the host Windows build and return the corresponding vtable configuration."""
-    if sys.platform != "win32":
-        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
-    build = sys.getwindowsversion().build
-    for cfg in ALL_CONFIGS:
-        if cfg.build_min <= build <= cfg.build_max:
-            return cfg
-    if build >= 26100:
-        return CONFIG_26100
-    raise UnsupportedBuildError(f"Windows build {build} is not supported by winvda")
+    """Detect the host Windows build/UBR and return the primary candidate vtable configuration."""
+    build, ubr = get_windows_build_and_ubr()
+    return rank_configs_for_build(build, ubr)[0]

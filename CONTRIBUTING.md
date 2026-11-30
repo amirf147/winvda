@@ -6,7 +6,7 @@ This guide details the development workflow, quality gates, and patch submission
 
 ## 1. Development Environment Setup
 
-`winvda` uses Python standard library `ctypes` without external runtime dependencies. Development tooling requires Python 3.10 or higher.
+`winvda` uses Python standard library modules (`ctypes`, `winreg`) without external runtime dependencies. Development tooling requires Python 3.10 or higher.
 
 1. Clone the repository:
    ```powershell
@@ -84,12 +84,16 @@ Body paragraph explaining why the change was needed and the architectural contex
 
 ### Scopes
 Use granular scopes identifying the exact component:
+* `core/com`: Changes to `winvda/_com.py`.
+* `core/backends`: Changes to `winvda/_backends/`.
 * `core/engine`: Changes to `winvda/engine.py`.
 * `core/pinning`: Changes to `winvda/pinning.py`.
 * `core/vtables`: Changes to `winvda/_vtables.py`.
 * `core/win32`: Changes to `winvda/_win32.py`.
 * `cli`: Changes to `winvda/__main__.py`.
-* `packaging`: Changes to `pyproject.toml` or package markers.
+* `docs`: Changes to `README.md`, `CONTRIBUTING.md`, or `docs/`.
+* `tests`: Changes to `tests/`.
+* `packaging`: Changes to `pyproject.toml`, `__version__`, or package markers.
 
 ### Constraints
 * Use lowercase imperative mood without a trailing period in the title.

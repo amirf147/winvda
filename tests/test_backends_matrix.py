@@ -1,0 +1,887 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Amir Farhadi
+"""Multi-build COM vtable unit test matrix using independent ground-truth slot maps."""
+
+import ctypes
+from ctypes import c_void_p
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+from uuid import UUID, uuid4
+
+import pytest
+
+import winvda._backends.desktop as desktop_mod
+import winvda._backends.pinning as pinning_mod
+import winvda._backends.views as views_mod
+import winvda._com as com_mod
+from winvda._backends import ComDesktopBackend, ComPinningBackend, ComViewService
+from winvda._vtables import (
+    CONFIG_14393,
+    CONFIG_19041,
+    CONFIG_22000,
+    CONFIG_22621,
+    CONFIG_22631,
+    CONFIG_26100,
+    IID_IApplicationView,
+    IID_IApplicationViewCollection,
+    IID_IVirtualDesktopPinnedApps,
+)
+from winvda._win32 import (
+    E_FAIL,
+    E_NOINTERFACE,
+    E_POINTER,
+    RPC_S_SERVER_UNAVAILABLE,
+    S_OK,
+    guid_to_py_uuid,
+    py_uuid_to_guid,
+)
+from winvda.errors import (
+    DesktopNotFoundError,
+    ShellUnavailableError,
+    UnsupportedBuildError,
+    VdaComError,
+    WindowNotFoundError,
+)
+
+
+def _signed_hr(unsigned_hr: int) -> int:
+    return unsigned_hr - (1 << 32) if unsigned_hr >= 0x80000000 else unsigned_hr
+
+
+# Independent ground-truth Windows COM vtable layouts (intentionally NOT imported from _vtables.py)
+@dataclass(frozen=True)
+class _GroundTruthSchema:
+    manager_iid: UUID
+    desktop_iid: UUID
+    v1_desktop_returned_by_manager: bool
+    takes_hwnd: bool
+    slot_move_view: int
+    slot_get_current: int
+    slot_get_desktops: int
+    slot_switch: int
+    slot_create: int
+    slot_remove: int
+    slot_find: int
+    slot_set_name: Optional[int]
+    slot_vd_get_id: int
+    slot_vd_get_name: Optional[int]
+
+
+GT_WIN10_V1 = _GroundTruthSchema(
+    manager_iid=UUID("{F31574D6-B682-4CDC-BD56-1827860ABEC6}"),
+    desktop_iid=UUID("{FF72FFDD-BE7E-43FC-9C03-AD81681E88E4}"),
+    v1_desktop_returned_by_manager=True,
+    takes_hwnd=False,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=7,
+    slot_switch=9,
+    slot_create=10,
+    slot_remove=11,
+    slot_find=12,
+    slot_set_name=None,
+    slot_vd_get_id=4,
+    slot_vd_get_name=None,
+)
+
+GT_WIN10_V2 = _GroundTruthSchema(
+    manager_iid=UUID("{0F3A72B0-4566-487E-9A33-4ED302F6D6CE}"),
+    desktop_iid=UUID("{31EBDE3F-6EC3-4CBD-B9FB-0EF6D09B41F4}"),
+    v1_desktop_returned_by_manager=True,  # GetCurrent/Create/Find return IVirtualDesktop* (no GetName)
+    takes_hwnd=False,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=7,
+    slot_switch=9,
+    slot_create=10,
+    slot_remove=11,
+    slot_find=12,
+    slot_set_name=14,
+    slot_vd_get_id=4,
+    slot_vd_get_name=5,
+)
+
+GT_WIN11_22000 = _GroundTruthSchema(
+    manager_iid=UUID("{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}"),
+    desktop_iid=UUID("{536D3495-B208-4CC9-AE26-DE8111275BF8}"),
+    v1_desktop_returned_by_manager=False,
+    takes_hwnd=True,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=8,  # Slot 7 is GetAllCurrentDesktops()
+    slot_switch=10,
+    slot_create=11,
+    slot_remove=13,
+    slot_find=14,
+    slot_set_name=16,
+    slot_vd_get_id=4,
+    slot_vd_get_name=6,
+)
+
+GT_WIN11_22621 = _GroundTruthSchema(
+    manager_iid=UUID("{A3175F2D-239C-4BD2-8AA0-EEBA8B0B138E}"),
+    desktop_iid=UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}"),
+    v1_desktop_returned_by_manager=False,
+    takes_hwnd=False,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=7,
+    slot_switch=9,
+    slot_create=10,
+    slot_remove=12,
+    slot_find=13,
+    slot_set_name=15,
+    slot_vd_get_id=4,
+    slot_vd_get_name=5,
+)
+
+GT_WIN11_22631 = _GroundTruthSchema(
+    manager_iid=UUID("{4970BA3D-FD4E-4647-BEA3-D89076EF4B9C}"),
+    desktop_iid=UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}"),
+    v1_desktop_returned_by_manager=False,
+    takes_hwnd=False,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=7,
+    slot_switch=9,
+    slot_create=10,
+    slot_remove=12,
+    slot_find=13,
+    slot_set_name=15,
+    slot_vd_get_id=4,
+    slot_vd_get_name=5,
+)
+
+GT_WIN11_26100 = _GroundTruthSchema(
+    manager_iid=UUID("{53F5CA0B-158F-4124-900C-057158060B27}"),
+    desktop_iid=UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}"),
+    v1_desktop_returned_by_manager=False,
+    takes_hwnd=False,
+    slot_move_view=4,
+    slot_get_current=6,
+    slot_get_desktops=7,
+    slot_switch=9,
+    slot_create=11,
+    slot_remove=13,
+    slot_find=14,
+    slot_set_name=16,
+    slot_vd_get_id=4,
+    slot_vd_get_name=5,
+)
+
+# Independent ground-truth IApplicationView / Collection / PinnedApps slots
+GT_AVC_GET_VIEWS_BY_Z_ORDER = 4
+GT_AVC_GET_VIEW_FOR_HWND = 6
+GT_VIEW_GET_AUMID = 17
+GT_VIEW_GET_VIRTUAL_DESKTOP_ID = 25
+GT_PINNED_IS_APP_PINNED = 3
+GT_PINNED_PIN_APP = 4
+GT_PINNED_UNPIN_APP = 5
+GT_PINNED_IS_VIEW_PINNED = 6
+GT_PINNED_PIN_VIEW = 7
+GT_PINNED_UNPIN_VIEW = 8
+
+
+@dataclass
+class _FakeDesktopState:
+    uid: UUID
+    name: str
+
+
+@dataclass
+class _FakeViewState:
+    hwnd: int
+    title: str
+    aumid: Optional[str]
+    desktop_id: UUID
+    is_pinned: bool = False
+
+
+@dataclass
+class _FakeShellHarness:
+    """In-memory COM vtable simulator with independent ground-truth ABI and leak tracking."""
+
+    active_schema: Optional[_GroundTruthSchema]
+    desktops: List[_FakeDesktopState] = field(default_factory=list)
+    current_index: int = 0
+    views: List[_FakeViewState] = field(default_factory=list)
+    pinned_app_ids: Set[str] = field(default_factory=set)
+    fail_find_uuid: Optional[UUID] = None
+    fail_avc_hr: Optional[int] = None
+    return_null_for_slot: Optional[int] = None
+
+    _next_handle: int = 0x10000
+    alive_ptrs: Dict[int, str] = field(default_factory=dict)
+    ptr_objects: Dict[int, Tuple[str, object]] = field(default_factory=dict)
+    alive_hstrings: Dict[int, str] = field(default_factory=dict)
+    alive_cotaskmem: Dict[int, object] = field(default_factory=dict)
+    session_count: int = 0
+    query_service_iids: List[UUID] = field(default_factory=list)
+
+    def _alloc_ptr(self, kind: str, payload: object) -> int:
+        handle = self._next_handle
+        self._next_handle += 0x10
+        self.alive_ptrs[handle] = kind
+        self.ptr_objects[handle] = (kind, payload)
+        return handle
+
+    def release_ptr(self, ptr: Optional[c_void_p]) -> None:
+        if not ptr or not getattr(ptr, "value", None):
+            return
+        handle = ptr.value
+        assert handle in self.alive_ptrs, f"Double-release or unknown COM pointer {handle:#x}"
+        del self.alive_ptrs[handle]
+
+    def alloc_hstring(self, text: str) -> c_void_p:
+        handle = self._next_handle
+        self._next_handle += 0x10
+        self.alive_hstrings[handle] = text
+        return c_void_p(handle)
+
+    def read_hstring(self, hstr: c_void_p) -> str:
+        if not hstr or not hstr.value:
+            return ""
+        handle = hstr.value
+        assert handle in self.alive_hstrings, f"Invalid HSTRING handle {handle:#x}"
+        return self.alive_hstrings.pop(handle)
+
+    def delete_hstring(self, hstr: Optional[c_void_p]) -> None:
+        if not hstr or not getattr(hstr, "value", None):
+            return
+        handle = hstr.value
+        assert handle in self.alive_hstrings, f"Double-free HSTRING handle {handle:#x}"
+        del self.alive_hstrings[handle]
+
+    def free_cotaskmem(self, ptr) -> None:
+        addr = ctypes.cast(ptr, c_void_p).value
+        assert addr in self.alive_cotaskmem, f"Invalid or double-freed CoTaskMem pointer {addr:#x}"
+        del self.alive_cotaskmem[addr]
+
+    def make_session(self):
+        harness = self
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self._sp = com_mod.ComPtr()
+
+            @property
+            def service_provider(self) -> c_void_p:
+                return self._sp.raw
+
+            def __enter__(self):
+                harness.session_count += 1
+                self._sp = com_mod.ComPtr(c_void_p(harness._alloc_ptr("IServiceProvider", None)))
+                return self
+
+            def query_service(self, service_guid, interface_iid, context):
+                res = self.try_query_service(service_guid, interface_iid, context)
+                if res is None:
+                    raise VdaComError(E_NOINTERFACE, "No interface", context)
+                return res
+
+            def try_query_service(self, _service_guid, interface_iid, _context):
+                req_uuid = guid_to_py_uuid(interface_iid)
+                harness.query_service_iids.append(req_uuid)
+
+                if req_uuid == guid_to_py_uuid(IID_IApplicationViewCollection):
+                    return com_mod.ComPtr(c_void_p(harness._alloc_ptr("IApplicationViewCollection", None)))
+                if req_uuid == guid_to_py_uuid(IID_IVirtualDesktopPinnedApps):
+                    return com_mod.ComPtr(c_void_p(harness._alloc_ptr("IVirtualDesktopPinnedApps", None)))
+
+                if harness.active_schema is not None and req_uuid == harness.active_schema.manager_iid:
+                    ptr = harness._alloc_ptr("IVirtualDesktopManagerInternal", harness.active_schema)
+                    return com_mod.ComPtr(c_void_p(ptr))
+                return None
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self._sp.release()
+
+        return _FakeSession()
+
+    def call_vtable(self, ptr: c_void_p, slot: int, _restype, _argtypes, *args):
+        assert ptr and ptr.value in self.alive_ptrs, f"Use-after-free or invalid COM pointer {ptr}"
+        kind, payload = self.ptr_objects[ptr.value]
+
+        if kind == "IVirtualDesktopManagerInternal":
+            return self._dispatch_vdm(payload, slot, args)
+        if kind == "IObjectArray":
+            return self._dispatch_object_array(payload, slot, args)
+        if kind in ("IVirtualDesktop_v1", "IVirtualDesktop_typed"):
+            return self._dispatch_vd(kind, payload, slot, args)
+        if kind == "IApplicationViewCollection":
+            return self._dispatch_avc(slot, args)
+        if kind == "IApplicationView":
+            return self._dispatch_view(payload, slot, args)
+        if kind == "IVirtualDesktopPinnedApps":
+            return self._dispatch_pinned(slot, args)
+        raise AssertionError(f"Unexpected COM object kind: {kind}")
+
+    def _vd_kind_from_manager(self, schema: _GroundTruthSchema) -> str:
+        return "IVirtualDesktop_v1" if schema.v1_desktop_returned_by_manager else "IVirtualDesktop_typed"
+
+    def _dispatch_vdm(self, schema: _GroundTruthSchema, slot: int, args: tuple) -> int:
+        if self.return_null_for_slot == slot:
+            args[-1]._obj.value = None
+            return S_OK
+
+        if slot == schema.slot_get_desktops:
+            if schema.takes_hwnd:
+                assert len(args) == 2 and args[0] == 0
+                out_ptr = args[1]._obj
+            else:
+                assert len(args) == 1
+                out_ptr = args[0]._obj
+            items = [("IVirtualDesktop_typed", (schema, d)) for d in self.desktops]
+            out_ptr.value = self._alloc_ptr("IObjectArray", (schema.desktop_iid, items))
+            return S_OK
+
+        if slot == schema.slot_get_current:
+            if schema.takes_hwnd:
+                assert len(args) == 2 and args[0] == 0
+                out_ptr = args[1]._obj
+            else:
+                assert len(args) == 1
+                out_ptr = args[0]._obj
+            cur = self.desktops[self.current_index]
+            out_ptr.value = self._alloc_ptr(self._vd_kind_from_manager(schema), (schema, cur))
+            return S_OK
+
+        if slot == schema.slot_find:
+            req_uuid = guid_to_py_uuid(args[0]._obj)
+            out_ptr = args[1]._obj
+            if self.fail_find_uuid == req_uuid:
+                return _signed_hr(E_FAIL)
+            for d in self.desktops:
+                if d.uid == req_uuid:
+                    out_ptr.value = self._alloc_ptr(self._vd_kind_from_manager(schema), (schema, d))
+                    return S_OK
+            out_ptr.value = None
+            return S_OK
+
+        if slot == schema.slot_switch:
+            if schema.takes_hwnd:
+                assert len(args) == 2 and args[0] == 0
+                target_ptr = args[1]
+            else:
+                assert len(args) == 1
+                target_ptr = args[0]
+            _kind, (_s, d) = self.ptr_objects[target_ptr.value]
+            self.current_index = self.desktops.index(d)
+            return S_OK
+
+        if slot == schema.slot_create:
+            if schema.takes_hwnd:
+                assert len(args) == 2 and args[0] == 0
+                out_ptr = args[1]._obj
+            else:
+                assert len(args) == 1
+                out_ptr = args[0]._obj
+            new_d = _FakeDesktopState(uid=uuid4(), name="")
+            self.desktops.append(new_d)
+            out_ptr.value = self._alloc_ptr(self._vd_kind_from_manager(schema), (schema, new_d))
+            return S_OK
+
+        if slot == schema.slot_remove:
+            p_destroy, p_fallback = args
+            _k1, (_s1, d_destroy) = self.ptr_objects[p_destroy.value]
+            _k2, (_s2, d_fallback) = self.ptr_objects[p_fallback.value]
+            assert d_destroy.uid != d_fallback.uid
+            self.desktops.remove(d_destroy)
+            self.current_index = self.desktops.index(d_fallback)
+            return S_OK
+
+        if schema.slot_set_name is not None and slot == schema.slot_set_name:
+            p_vd, hstr = args
+            _k, (_s, d) = self.ptr_objects[p_vd.value]
+            assert hstr.value in self.alive_hstrings
+            d.name = self.alive_hstrings[hstr.value]
+            return S_OK
+
+        if slot == schema.slot_move_view:
+            p_view, p_vd = args
+            _kv, view = self.ptr_objects[p_view.value]
+            _kd, (_s, d) = self.ptr_objects[p_vd.value]
+            view.desktop_id = d.uid
+            return S_OK
+
+        raise AssertionError(f"Unexpected VDM slot {slot} for {schema.manager_iid}")
+
+    def _dispatch_object_array(self, payload, slot: int, args: tuple) -> int:
+        expected_iid, items = payload
+        if slot == 3:  # GetCount
+            args[0]._obj.value = len(items)
+            return S_OK
+        if slot == 4:  # GetAt
+            idx = args[0]
+            req_iid = guid_to_py_uuid(args[1]._obj)
+            out_ptr = args[2]._obj
+            if req_iid != expected_iid:
+                return _signed_hr(E_NOINTERFACE)
+            item_kind, item_payload = items[idx]
+            out_ptr.value = self._alloc_ptr(item_kind, item_payload)
+            return S_OK
+        raise AssertionError(f"Unexpected IObjectArray slot {slot}")
+
+    def _dispatch_vd(self, kind: str, payload, slot: int, args: tuple) -> int:
+        schema, desktop = payload
+        if slot == schema.slot_vd_get_id:
+            g = py_uuid_to_guid(desktop.uid)
+            ctypes.memmove(ctypes.byref(args[0]._obj), ctypes.byref(g), ctypes.sizeof(g))
+            return S_OK
+        if schema.slot_vd_get_name is not None and slot == schema.slot_vd_get_name:
+            # Enforce Win10 ABI: GetName is ONLY valid on IVirtualDesktop2 (from GetAt), never v1 IVirtualDesktop*
+            assert kind == "IVirtualDesktop_typed", "Called GetName on raw v1 IVirtualDesktop* pointer"
+            if desktop.name:
+                args[0]._obj.value = self.alloc_hstring(desktop.name).value
+            else:
+                args[0]._obj.value = None
+            return S_OK
+        raise AssertionError(f"Unexpected {kind} slot {slot}")
+
+    def _dispatch_avc(self, slot: int, args: tuple) -> int:
+        if self.fail_avc_hr is not None:
+            return _signed_hr(self.fail_avc_hr)
+        if slot == GT_AVC_GET_VIEW_FOR_HWND:
+            hwnd = args[0]
+            out_ptr = args[1]._obj
+            for v in self.views:
+                if v.hwnd == hwnd:
+                    out_ptr.value = self._alloc_ptr("IApplicationView", v)
+                    return S_OK
+            return _signed_hr(E_FAIL)
+        if slot == GT_AVC_GET_VIEWS_BY_Z_ORDER:
+            items = [("IApplicationView", v) for v in self.views]
+            args[0]._obj.value = self._alloc_ptr("IObjectArray", (guid_to_py_uuid(IID_IApplicationView), items))
+            return S_OK
+        raise AssertionError(f"Unexpected IApplicationViewCollection slot {slot}")
+
+    def _dispatch_view(self, view: _FakeViewState, slot: int, args: tuple) -> int:
+        if slot == GT_VIEW_GET_AUMID:
+            if view.aumid is None:
+                return _signed_hr(E_FAIL)
+            buf = ctypes.create_unicode_buffer(view.aumid)
+            addr = ctypes.addressof(buf)
+            self.alive_cotaskmem[addr] = buf
+            ctypes.memmove(
+                ctypes.byref(args[0]._obj),
+                ctypes.byref(c_void_p(addr)),
+                ctypes.sizeof(c_void_p),
+            )
+            return S_OK
+        if slot == GT_VIEW_GET_VIRTUAL_DESKTOP_ID:
+            g = py_uuid_to_guid(view.desktop_id)
+            ctypes.memmove(ctypes.byref(args[0]._obj), ctypes.byref(g), ctypes.sizeof(g))
+            return S_OK
+        raise AssertionError(f"Unexpected IApplicationView slot {slot}")
+
+    def _dispatch_pinned(self, slot: int, args: tuple) -> int:
+        if slot == GT_PINNED_IS_APP_PINNED:
+            app_id = args[0]
+            args[1]._obj.value = 1 if app_id in self.pinned_app_ids else 0
+            return S_OK
+        if slot == GT_PINNED_PIN_APP:
+            self.pinned_app_ids.add(args[0])
+            return S_OK
+        if slot == GT_PINNED_UNPIN_APP:
+            self.pinned_app_ids.discard(args[0])
+            return S_OK
+        if slot == GT_PINNED_IS_VIEW_PINNED:
+            _k, view = self.ptr_objects[args[0].value]
+            args[1]._obj.value = 1 if view.is_pinned else 0
+            return S_OK
+        if slot == GT_PINNED_PIN_VIEW:
+            _k, view = self.ptr_objects[args[0].value]
+            view.is_pinned = True
+            return S_OK
+        if slot == GT_PINNED_UNPIN_VIEW:
+            _k, view = self.ptr_objects[args[0].value]
+            view.is_pinned = False
+            return S_OK
+        raise AssertionError(f"Unexpected IVirtualDesktopPinnedApps slot {slot}")
+
+
+def _patch_harness(monkeypatch, harness: _FakeShellHarness) -> None:
+    monkeypatch.setattr(com_mod, "safe_release", harness.release_ptr)
+    monkeypatch.setattr(com_mod, "call_vtable", harness.call_vtable)
+    monkeypatch.setattr(com_mod, "create_hstring", harness.alloc_hstring)
+    monkeypatch.setattr(com_mod, "delete_hstring", harness.delete_hstring)
+    monkeypatch.setattr(desktop_mod, "call_vtable", harness.call_vtable)
+    monkeypatch.setattr(desktop_mod, "read_hstring", harness.read_hstring)
+    monkeypatch.setattr(desktop_mod, "delete_hstring", harness.delete_hstring)
+    monkeypatch.setattr(views_mod, "call_vtable", harness.call_vtable)
+    monkeypatch.setattr(pinning_mod, "call_vtable", harness.call_vtable)
+
+    class _FakeUser32:
+        def IsWindow(self, hwnd: int) -> int:
+            return 1 if any(v.hwnd == hwnd for v in harness.views) else 0
+
+    class _FakeOle32:
+        def CoTaskMemFree(self, ptr) -> None:
+            harness.free_cotaskmem(ptr)
+
+    monkeypatch.setattr(desktop_mod, "user32", _FakeUser32())
+    monkeypatch.setattr(pinning_mod, "user32", _FakeUser32())
+    monkeypatch.setattr(
+        pinning_mod,
+        "get_window_title",
+        lambda hwnd: next((v.title for v in harness.views if v.hwnd == hwnd), ""),
+    )
+    monkeypatch.setattr(views_mod, "ole32", _FakeOle32())
+
+
+def test_issue_4_win10_22h2_returns_custom_desktop_names_and_supports_rename(monkeypatch):
+    """Regression test for Issue #4: Windows 10 2004-22H2 (build 19045) custom desktop names."""
+    d1, d2, d3 = uuid4(), uuid4(), uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN10_V2,
+        desktops=[
+            _FakeDesktopState(d1, "Coding"),
+            _FakeDesktopState(d2, ""),
+            _FakeDesktopState(d3, "Browser"),
+        ],
+        current_index=2,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (19045, 5131),
+    )
+
+    desktops = backend.get_desktops()
+    assert [(d.number, d.name, d.id) for d in desktops] == [
+        (1, "Coding", d1),
+        (2, "Desktop 2", d2),
+        (3, "Browser", d3),
+    ]
+    assert backend.resolved_config is CONFIG_19041
+
+    # get_current_desktop returns real name in a single COM session without calling slot 5 on v1 ptr
+    sessions_before = harness.session_count
+    cur = backend.get_current_desktop()
+    assert cur.id == d3
+    assert cur.number == 3
+    assert cur.name == "Browser"
+    assert harness.session_count == sessions_before + 1
+
+    # set_desktop_name works natively via IVirtualDesktopManagerInternal2::SetName (slot 14)
+    backend.set_desktop_name(2, "Docs")
+    assert backend.get_desktops()[1].name == "Docs"
+
+    # create_desktop(name=...) applies custom name in a single session
+    sessions_before = harness.session_count
+    created = backend.create_desktop(name="Research")
+    assert created.name == "Research"
+    assert created.number == 4
+    assert harness.session_count == sessions_before + 1
+
+    # switch_desktop resolves by custom name in a single session
+    sessions_before = harness.session_count
+    backend.switch_desktop("Coding")
+    assert harness.current_index == 0
+    assert harness.session_count == sessions_before + 1
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+
+
+def test_win10_v1_fallback_when_v2_unavailable(monkeypatch):
+    """If a Win10 host lacks IVirtualDesktopManagerInternal2, gracefully downgrade to v1."""
+    d1 = uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN10_V1,
+        desktops=[_FakeDesktopState(d1, "IgnoredInV1")],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (19045, 0),
+    )
+
+    desktops = backend.get_desktops()
+    assert backend.resolved_config is CONFIG_14393
+    assert desktops[0].name == "Desktop 1"
+
+    with pytest.raises(UnsupportedBuildError):
+        backend.set_desktop_name(1, "Renamed")
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected_cfg", "build", "ubr"),
+    [
+        (GT_WIN11_22000, CONFIG_22000, 22000, 1000),
+        (GT_WIN11_22621, CONFIG_22621, 22621, 2215),
+        (GT_WIN11_22631, CONFIG_22631, 22631, 2861),
+        (GT_WIN11_26100, CONFIG_26100, 26100, 100),
+    ],
+)
+def test_all_windows_11_build_profiles_full_lifecycle(monkeypatch, schema, expected_cfg, build, ubr):
+    d1, d2 = uuid4(), uuid4()
+    harness = _FakeShellHarness(
+        active_schema=schema,
+        desktops=[_FakeDesktopState(d1, "Alpha"), _FakeDesktopState(d2, "Beta")],
+        current_index=0,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (build, ubr),
+    )
+
+    assert [d.name for d in backend.get_desktops()] == ["Alpha", "Beta"]
+    assert backend.resolved_config is expected_cfg
+
+    backend.switch_desktop("beta")
+    assert backend.get_current_desktop().id == d2
+
+    new_d = backend.create_desktop(name="Gamma")
+    assert new_d.name == "Gamma"
+
+    backend.remove_desktop(new_d.id, fallback=d1)
+    assert [d.id for d in backend.get_desktops()] == [d1, d2]
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+
+
+def test_iid_negotiation_and_renegotiation_on_mid_build_drift(monkeypatch):
+    """Probes fallback schemas on E_NOINTERFACE and heals if shell rotates IID later."""
+    d1 = uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Primary")],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (22631, 2000),
+    )
+
+    desktops = backend.get_desktops()
+    assert desktops[0].name == "Primary"
+    assert backend.resolved_config is CONFIG_26100
+    assert harness.query_service_iids == [
+        guid_to_py_uuid(CONFIG_22631.manager_iid),
+        guid_to_py_uuid(CONFIG_26100.manager_iid),
+    ]
+
+    # Subsequent call uses cached stateless schema on try #1 (single QueryService call)
+    harness.query_service_iids.clear()
+    backend.get_desktops()
+    assert harness.query_service_iids == [guid_to_py_uuid(CONFIG_26100.manager_iid)]
+
+    # Simulate explorer.exe exposing a different schema later -> auto-renegotiates
+    harness.active_schema = GT_WIN11_22631
+    harness.query_service_iids.clear()
+    backend.get_desktops()
+    assert backend.resolved_config is CONFIG_22631
+    assert harness.query_service_iids == [
+        guid_to_py_uuid(CONFIG_26100.manager_iid),
+        guid_to_py_uuid(CONFIG_22631.manager_iid),
+    ]
+    assert harness.alive_ptrs == {}
+
+
+def test_unsupported_shell_and_null_out_pointers_raise_clear_errors(monkeypatch):
+    harness = _FakeShellHarness(active_schema=None)
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+
+    with pytest.raises(UnsupportedBuildError):
+        backend.get_desktops()
+    assert harness.alive_ptrs == {}
+
+    # S_OK with null out-pointer on GetDesktops / GetCurrentDesktop / CreateDesktop -> E_POINTER
+    harness.active_schema = GT_WIN11_26100
+    for slot, call_fn in (
+        (GT_WIN11_26100.slot_get_desktops, backend.get_desktops),
+        (GT_WIN11_26100.slot_get_current, backend.get_current_desktop),
+        (GT_WIN11_26100.slot_create, backend.create_desktop),
+    ):
+        harness.return_null_for_slot = slot
+        with pytest.raises(VdaComError) as exc_info:
+            call_fn()
+        assert exc_info.value.hresult == E_POINTER
+        assert harness.alive_ptrs == {}
+
+
+def test_remove_desktop_releases_destroy_ptr_when_fallback_find_fails(monkeypatch):
+    """Regression test: p_destroy must not leak if FindDesktop(fallback) raises."""
+    d1, d2 = uuid4(), uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "One"), _FakeDesktopState(d2, "Two")],
+        fail_find_uuid=d2,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+
+    with pytest.raises(VdaComError):
+        backend.remove_desktop(d1, fallback=d2)
+
+    assert harness.alive_ptrs == {}
+
+
+def test_desktop_target_validation_fails_fast_before_com(monkeypatch):
+    d1 = uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Only")],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+
+    # TypeError and direct same-UUID ValueError must fail BEFORE opening any COM session
+    with pytest.raises(TypeError):
+        backend.switch_desktop(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Fallback desktop cannot be"):
+        backend.remove_desktop(d1, fallback=d1)
+    assert harness.session_count == 0
+
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_desktop(99)
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_desktop("NonExistent")
+    with pytest.raises(VdaComError, match="sole remaining"):
+        backend.remove_desktop(1)
+
+    assert harness.alive_ptrs == {}
+
+
+def test_move_window_to_desktop_single_session_and_leak_free(monkeypatch):
+    d1, d2 = uuid4(), uuid4()
+    view = _FakeViewState(hwnd=0x1111, title="Editor", aumid="App.Editor", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN10_V2,
+        desktops=[_FakeDesktopState(d1, "Main"), _FakeDesktopState(d2, "Side")],
+        views=[view],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (19045, 0),
+    )
+
+    backend.move_window_to_desktop(0x1111, "Side")
+    assert view.desktop_id == d2
+    assert harness.session_count == 1
+    assert harness.alive_ptrs == {}
+
+    with pytest.raises(WindowNotFoundError):
+        backend.move_window_to_desktop(0x9999, "Side")
+
+
+def test_pinning_backend_xaml_island_parity_toggles_and_cotaskmem_safety(monkeypatch):
+    d1 = uuid4()
+    term_1 = _FakeViewState(
+        hwnd=0x2001,
+        title="Terminal 1",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0001",
+        desktop_id=d1,
+    )
+    term_2 = _FakeViewState(
+        hwnd=0x2002,
+        title="Terminal 2",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0002",
+        desktop_id=d1,
+    )
+    classic = _FakeViewState(hwnd=0x2003, title="Classic Win32", aumid=None, desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[term_1, term_2, classic],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComPinningBackend(
+        session_factory=harness.make_session,
+        view_service=ComViewService(),
+    )
+
+    # Pinning multi-window app registers base AUMID and pins all sibling views in 1 session
+    backend.pin_app(0x2001)
+    assert harness.session_count == 1
+    assert "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" in harness.pinned_app_ids
+    assert term_1.is_pinned is True
+    assert term_2.is_pinned is True
+    assert classic.is_pinned is False
+
+    # Newly opened third Terminal window is reconciled by sync_pinned_apps
+    term_3 = _FakeViewState(
+        hwnd=0x2004,
+        title="Terminal 3",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0003",
+        desktop_id=d1,
+    )
+    harness.views.append(term_3)
+    assert backend.sync_pinned_apps() == 1
+    assert term_3.is_pinned is True
+
+    # Single-session toggle_pin_app unpins all siblings in 1 session
+    sessions_before = harness.session_count
+    assert backend.toggle_pin_app(0x2001) is False
+    assert harness.session_count == sessions_before + 1
+    assert "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" not in harness.pinned_app_ids
+    assert term_1.is_pinned is False
+    assert term_2.is_pinned is False
+    assert term_3.is_pinned is False
+
+    # Single-session toggle_pin_window toggles classic Win32 window in 1 session
+    sessions_before = harness.session_count
+    assert backend.toggle_pin_window(0x2003) is True
+    assert harness.session_count == sessions_before + 1
+    assert classic.is_pinned is True
+
+    # WindowView snapshot exposes normalized base_app_id, XAML island status, and desktop_id (slot 25)
+    snap = backend.get_window_view(0x2001)
+    assert snap.base_app_id == "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+    assert snap.is_xaml_island is True
+    assert snap.desktop_id == d1
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_pinning_propagates_shell_unavailable_never_masks_transport_errors(monkeypatch):
+    d1 = uuid4()
+    view = _FakeViewState(hwnd=0x3001, title="App", aumid="App.Id", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[view],
+        fail_avc_hr=RPC_S_SERVER_UNAVAILABLE,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComPinningBackend(
+        session_factory=harness.make_session,
+        view_service=ComViewService(),
+    )
+
+    with pytest.raises(ShellUnavailableError):
+        backend.get_window_view(0x3001)
+
+    with pytest.raises(ShellUnavailableError):
+        backend.sync_pinned_apps()
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
