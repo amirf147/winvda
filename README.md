@@ -2,6 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/winvda.svg)](https://pypi.org/project/winvda/)
 [![Python versions](https://img.shields.io/pypi/pyversions/winvda.svg)](https://pypi.org/project/winvda/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/winvda?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/winvda)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE.txt)
 
 > Hardened, zero-cached-state Virtual Desktop engine for Windows 10 and 11.
