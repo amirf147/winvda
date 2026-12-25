@@ -288,6 +288,8 @@ calls = [
     lambda: winvda.unpin_app(1),
     lambda: winvda.toggle_pin_app(1),
     lambda: winvda.get_window_view(1),
+    lambda: winvda.is_window_pinned(1),
+    lambda: winvda.is_app_pinned(1),
     lambda: winvda.move_window_to_desktop(1, 1),
     lambda: winvda.sync_pinned_apps(),
 ]

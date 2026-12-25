@@ -88,11 +88,59 @@ def test_live_non_view_hwnd_raises_window_not_found():
     with pytest.raises(winvda.WindowNotFoundError):
         winvda.get_window_view(desktop_hwnd)
     with pytest.raises(winvda.WindowNotFoundError):
+        winvda.is_window_pinned(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.is_app_pinned(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
         winvda.pin_window(desktop_hwnd)
     with pytest.raises(winvda.WindowNotFoundError):
         winvda.unpin_window(desktop_hwnd)
     with pytest.raises(winvda.WindowNotFoundError):
         winvda.move_window_to_desktop(desktop_hwnd, 1)
+
+
+def test_live_get_thumbnail_window_roundtrip():
+    from winvda._backends import ComViewService
+    from winvda._com import ComSession
+    from winvda._win32 import user32
+
+    views = ComViewService()
+    fg_hwnd = winvda.get_foreground_window()
+
+    with ComSession() as session:
+        with views.acquire_collection(session) as p_avc:
+            # Verify slot 9 round-trips foreground HWND when it has a managed shell view
+            if fg_hwnd:
+                try:
+                    with views.get_view_for_hwnd(p_avc.raw, fg_hwnd) as p_view:
+                        assert views.get_thumbnail_window(p_view.raw) == fg_hwnd
+                except winvda.WindowNotFoundError:
+                    pass
+
+            # Verify z-order enumerated views resolve back to valid Win32 HWNDs
+            view_count = 0
+            resolved_hwnds = []
+            for p_view in views.iter_views_by_z_order(p_avc.raw):
+                view_count += 1
+                hwnd = views.get_thumbnail_window(p_view.raw)
+                if hwnd is not None:
+                    assert isinstance(hwnd, int) and hwnd > 0
+                    assert user32.IsWindow(hwnd)
+                    resolved_hwnds.append(hwnd)
+            if view_count > 0:
+                assert len(resolved_hwnds) >= 1
+
+
+def test_live_direct_pin_checks_match_window_view():
+    hwnd = winvda.get_foreground_window()
+    if not hwnd:
+        return
+    try:
+        view = winvda.get_window_view(hwnd)
+    except winvda.WindowNotFoundError:
+        return
+    assert winvda.is_window_pinned(hwnd) is view.is_pinned
+    assert winvda.is_app_pinned(hwnd) is view.is_app_pinned
 
 
 def test_hstring_lifecycle():

@@ -37,7 +37,7 @@ def get_window_view(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> 
 
 def is_window_pinned(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> bool:
     """Check whether an individual window is pinned to all virtual desktops."""
-    return _get_backend(_backend).get_window_view(hwnd).is_pinned
+    return _get_backend(_backend).is_window_pinned(hwnd)
 
 
 def pin_window(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> None:
@@ -56,8 +56,12 @@ def toggle_pin_window(hwnd: int, *, _backend: Optional[PinningBackend] = None) -
 
 
 def is_app_pinned(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> bool:
-    """Check whether the application owning the window is pinned across all desktops."""
-    return _get_backend(_backend).get_window_view(hwnd).is_app_pinned
+    """Check whether the application owning the window is pinned across all desktops.
+
+    For windows without an Application User Model ID (AUMID), falls back to
+    window-level pinned state to match pin_app(), unpin_app(), and toggle_pin_app().
+    """
+    return _get_backend(_backend).is_app_pinned(hwnd)
 
 
 def pin_app(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> None:

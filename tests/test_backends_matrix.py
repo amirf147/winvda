@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import winvda
 import winvda._backends.desktop as desktop_mod
 import winvda._backends.pinning as pinning_mod
 import winvda._backends.views as views_mod
@@ -175,6 +176,7 @@ GT_WIN11_26100 = _GroundTruthSchema(
 # Independent ground-truth IApplicationView / Collection / PinnedApps slots
 GT_AVC_GET_VIEWS_BY_Z_ORDER = 4
 GT_AVC_GET_VIEW_FOR_HWND = 6
+GT_VIEW_GET_THUMBNAIL_WINDOW = 9
 GT_VIEW_GET_AUMID = 17
 GT_VIEW_GET_VIRTUAL_DESKTOP_ID = 25
 GT_PINNED_IS_APP_PINNED = 3
@@ -213,6 +215,8 @@ class _FakeShellHarness:
     fail_find_uuid: Optional[UUID] = None
     fail_avc_hr: Optional[int] = None
     fail_get_name_hr: Optional[int] = None
+    fail_thumbnail_hr: Optional[int] = None
+    return_null_thumbnail: bool = False
     return_null_for_slot: Optional[int] = None
 
     _next_handle: int = 0x10000
@@ -222,6 +226,9 @@ class _FakeShellHarness:
     alive_cotaskmem: Dict[int, object] = field(default_factory=dict)
     session_count: int = 0
     query_service_iids: List[UUID] = field(default_factory=list)
+    view_slots_called: List[int] = field(default_factory=list)
+    pinned_slots_called: List[int] = field(default_factory=list)
+    title_lookups: List[int] = field(default_factory=list)
 
     def _alloc_ptr(self, kind: str, payload: object) -> int:
         handle = self._next_handle
@@ -463,6 +470,12 @@ class _FakeShellHarness:
         raise AssertionError(f"Unexpected IApplicationViewCollection slot {slot}")
 
     def _dispatch_view(self, view: _FakeViewState, slot: int, args: tuple) -> int:
+        self.view_slots_called.append(slot)
+        if slot == GT_VIEW_GET_THUMBNAIL_WINDOW:
+            if self.fail_thumbnail_hr is not None:
+                return _signed_hr(self.fail_thumbnail_hr)
+            args[0]._obj.value = None if self.return_null_thumbnail else view.hwnd
+            return S_OK
         if slot == GT_VIEW_GET_AUMID:
             if view.aumid is None:
                 return _signed_hr(E_FAIL)
@@ -482,6 +495,7 @@ class _FakeShellHarness:
         raise AssertionError(f"Unexpected IApplicationView slot {slot}")
 
     def _dispatch_pinned(self, slot: int, args: tuple) -> int:
+        self.pinned_slots_called.append(slot)
         if slot == GT_PINNED_IS_APP_PINNED:
             app_id = args[0]
             args[1]._obj.value = 1 if app_id in self.pinned_app_ids else 0
@@ -528,13 +542,13 @@ def _patch_harness(monkeypatch, harness: _FakeShellHarness) -> None:
         def CoTaskMemFree(self, ptr) -> None:
             harness.free_cotaskmem(ptr)
 
+    def _get_title(hwnd: int) -> str:
+        harness.title_lookups.append(hwnd)
+        return next((v.title for v in harness.views if v.hwnd == hwnd), "")
+
     monkeypatch.setattr(desktop_mod, "user32", _FakeUser32())
     monkeypatch.setattr(pinning_mod, "user32", _FakeUser32())
-    monkeypatch.setattr(
-        pinning_mod,
-        "get_window_title",
-        lambda hwnd: next((v.title for v in harness.views if v.hwnd == hwnd), ""),
-    )
+    monkeypatch.setattr(pinning_mod, "get_window_title", _get_title)
     monkeypatch.setattr(views_mod, "ole32", _FakeOle32())
 
 
@@ -984,6 +998,8 @@ def test_non_view_hwnd_consistent_window_not_found_and_preserves_unexpected_com_
     for fn in (
         lambda: desktop_backend.move_window_to_desktop(non_view_hwnd, d1),
         lambda: pinning_backend.get_window_view(non_view_hwnd),
+        lambda: pinning_backend.is_window_pinned(non_view_hwnd),
+        lambda: pinning_backend.is_app_pinned(non_view_hwnd),
         lambda: pinning_backend.pin_window(non_view_hwnd),
         lambda: pinning_backend.unpin_window(non_view_hwnd),
         lambda: pinning_backend.toggle_pin_window(non_view_hwnd),
@@ -1009,6 +1025,210 @@ def test_non_view_hwnd_consistent_window_not_found_and_preserves_unexpected_com_
         with pytest.raises(VdaComError) as exc_info:
             pinning_backend.pin_window(non_view_hwnd)
         assert exc_info.value.hresult == hr
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_session_scoped_composition_across_desktop_view_and_pinning(monkeypatch):
+    """Issue #8: compose desktop, view, and pinning operations inside a single ComSession."""
+    d1 = uuid4()
+    w1 = _FakeViewState(
+        hwnd=0x6001,
+        title="Terminal 1",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0001",
+        desktop_id=d1,
+    )
+    w2 = _FakeViewState(
+        hwnd=0x6002,
+        title="Terminal 2",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0002",
+        desktop_id=d1,
+    )
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[w1, w2],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    views = ComViewService()
+    desktop_backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+        view_service=views,
+    )
+    pinning_backend = ComPinningBackend(
+        session_factory=harness.make_session,
+        view_service=views,
+    )
+
+    with harness.make_session() as session:
+        created = desktop_backend.create_desktop_in_session(session, name="Group")
+        assert desktop_backend.resolve_desktop_id_in_session(session, "Group") == created.id
+        assert desktop_backend.resolve_desktop_id_in_session(session, created.id) == created.id
+
+        desktop_backend.move_window_to_desktop_in_session(session, 0x6001, "Group")
+        desktop_backend.switch_desktop_in_session(session, "Group")
+        assert desktop_backend.get_current_desktop_in_session(session).id == created.id
+
+        desktop_backend.set_desktop_name_in_session(session, created.id, "Work")
+        assert [d.name for d in desktop_backend.get_desktops_in_session(session)] == ["Main", "Work"]
+
+        pinning_backend.pin_window_in_session(session, 0x6001)
+        assert pinning_backend.is_window_pinned_in_session(session, 0x6001) is True
+        assert pinning_backend.toggle_pin_window_in_session(session, 0x6001) is False
+
+        pinning_backend.pin_app_in_session(session, 0x6001)
+        assert pinning_backend.is_app_pinned_in_session(session, 0x6001) is True
+        assert w1.is_pinned is True and w2.is_pinned is True
+
+        # Add a third sibling window and reconcile inside the same session
+        w3 = _FakeViewState(
+            hwnd=0x6003,
+            title="Terminal 3",
+            aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0003",
+            desktop_id=created.id,
+        )
+        harness.views.append(w3)
+        assert pinning_backend.sync_pinned_apps_in_session(session) == 1
+        assert w3.is_pinned is True
+
+        snap = pinning_backend.get_window_view_in_session(session, 0x6001)
+        assert snap.desktop_id == created.id
+        assert snap.is_pinned is True
+        assert snap.is_app_pinned is True
+
+        pinning_backend.unpin_app_in_session(session, 0x6001)
+        assert pinning_backend.is_app_pinned_in_session(session, 0x6001) is False
+
+        desktop_backend.remove_desktop_in_session(session, "Work", fallback="Main")
+        assert [d.id for d in desktop_backend.get_desktops_in_session(session)] == [d1]
+
+    assert harness.session_count == 1
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_get_thumbnail_window_resolves_hwnd_handles_null_and_propagates_shell_unavailable(monkeypatch):
+    """Issue #8: IApplicationView::GetThumbnailWindow (slot 9) maps views back to HWNDs."""
+    d1 = uuid4()
+    w1 = _FakeViewState(hwnd=0x7001, title="One", aumid="App.One", desktop_id=d1)
+    w2 = _FakeViewState(hwnd=0x100007002, title="High64", aumid="App.Two", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[w1, w2],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    views = ComViewService()
+    with harness.make_session() as session:
+        with views.acquire_collection(session) as p_avc:
+            resolved = [views.get_thumbnail_window(view_ptr.raw) for view_ptr in views.iter_views_by_z_order(p_avc.raw)]
+            assert resolved == [0x7001, 0x100007002]
+
+            # S_OK with NULL HWND returns None
+            harness.return_null_thumbnail = True
+            with views.get_view_for_hwnd(p_avc.raw, 0x7001) as p_view:
+                assert views.get_thumbnail_window(p_view.raw) is None
+            harness.return_null_thumbnail = False
+
+            # Non-transport COM failure (e.g. closing view) returns None
+            harness.fail_thumbnail_hr = E_FAIL
+            with views.get_view_for_hwnd(p_avc.raw, 0x7001) as p_view:
+                assert views.get_thumbnail_window(p_view.raw) is None
+
+            # Shell transport failure propagates ShellUnavailableError
+            harness.fail_thumbnail_hr = RPC_S_SERVER_UNAVAILABLE
+            with views.get_view_for_hwnd(p_avc.raw, 0x7001) as p_view:
+                with pytest.raises(ShellUnavailableError):
+                    views.get_thumbnail_window(p_view.raw)
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_direct_pin_checks_skip_window_view_and_align_aumid_less_windows(monkeypatch):
+    """Issue #8: direct boolean checks avoid WindowView construction and align AUMID-less apps."""
+    d1 = uuid4()
+    modern = _FakeViewState(
+        hwnd=0x8001,
+        title="Terminal",
+        aumid="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App~Wh~w0001",
+        desktop_id=d1,
+    )
+    classic = _FakeViewState(
+        hwnd=0x8002,
+        title="Classic Win32",
+        aumid=None,
+        desktop_id=d1,
+    )
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[modern, classic],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComPinningBackend(
+        session_factory=harness.make_session,
+        view_service=ComViewService(),
+    )
+
+    # is_window_pinned executes directly without reading AUMID, desktop_id, app pin state, or title
+    harness.view_slots_called.clear()
+    harness.pinned_slots_called.clear()
+    harness.title_lookups.clear()
+    assert winvda.is_window_pinned(0x8001, _backend=backend) is False
+    assert harness.view_slots_called == []
+    assert harness.pinned_slots_called == [GT_PINNED_IS_VIEW_PINNED]
+    assert harness.title_lookups == []
+
+    # is_app_pinned for an AUMID-bearing window reads AUMID + IsAppIdPinned only (no desktop_id or title)
+    harness.view_slots_called.clear()
+    harness.pinned_slots_called.clear()
+    harness.title_lookups.clear()
+    assert winvda.is_app_pinned(0x8001, _backend=backend) is False
+    assert harness.view_slots_called == [GT_VIEW_GET_AUMID]
+    assert harness.pinned_slots_called == [GT_PINNED_IS_APP_PINNED]
+    assert harness.title_lookups == []
+
+    # AUMID-less window: pin_app / unpin_app / toggle_pin_app / is_app_pinned / get_window_view agree
+    assert winvda.is_window_pinned(0x8002, _backend=backend) is False
+    assert winvda.is_app_pinned(0x8002, _backend=backend) is False
+    assert winvda.get_window_view(0x8002, _backend=backend).is_app_pinned is False
+
+    winvda.pin_app(0x8002, _backend=backend)
+    assert winvda.is_window_pinned(0x8002, _backend=backend) is True
+    assert winvda.is_app_pinned(0x8002, _backend=backend) is True
+    assert winvda.get_window_view(0x8002, _backend=backend).is_app_pinned is True
+
+    assert winvda.toggle_pin_app(0x8002, _backend=backend) is False
+    assert winvda.is_window_pinned(0x8002, _backend=backend) is False
+    assert winvda.is_app_pinned(0x8002, _backend=backend) is False
+    assert winvda.get_window_view(0x8002, _backend=backend).is_app_pinned is False
+
+    assert winvda.toggle_pin_app(0x8002, _backend=backend) is True
+    assert winvda.is_app_pinned(0x8002, _backend=backend) is True
+    winvda.unpin_app(0x8002, _backend=backend)
+    assert winvda.is_app_pinned(0x8002, _backend=backend) is False
+
+    # Invalid HWND fails fast before opening a COM session
+    sessions_before = harness.session_count
+    with pytest.raises(WindowNotFoundError):
+        winvda.is_window_pinned(0x9999, _backend=backend)
+    with pytest.raises(WindowNotFoundError):
+        winvda.is_app_pinned(0x9999, _backend=backend)
+    assert harness.session_count == sessions_before
+
+    # Transport errors propagate as ShellUnavailableError
+    harness.fail_avc_hr = RPC_S_SERVER_UNAVAILABLE
+    with pytest.raises(ShellUnavailableError):
+        winvda.is_window_pinned(0x8001, _backend=backend)
+    with pytest.raises(ShellUnavailableError):
+        winvda.is_app_pinned(0x8001, _backend=backend)
 
     assert harness.alive_ptrs == {}
     assert harness.alive_cotaskmem == {}
