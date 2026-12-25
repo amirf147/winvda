@@ -37,8 +37,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest
 
-      - name: Run Test Suite
+      - name: Run Unit Test Suite
         run: pytest -v
+
+      - name: Run Live Shell Integration Tests
+        run: pytest -v -m live
 
   code-quality:
     name: Lint & Code Formatting (Ruff)
@@ -63,6 +66,30 @@ jobs:
 
       - name: Verify Code Formatting (ruff format --check)
         run: ruff format --check .
+
+  type-check:
+    name: Static Type Checking (mypy)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install mypy
+        run: |
+          python -m pip install --upgrade pip
+          pip install mypy
+
+      - name: Type Check Codebase (win32)
+        run: mypy winvda
+
+      - name: Type Check Codebase (linux)
+        run: mypy --platform linux winvda
 
   repo-hygiene:
     name: Safety, Secrets, Path Hygiene & Documentation Links

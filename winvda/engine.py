@@ -8,13 +8,10 @@ its call scope, executes atomically, and releases all pointers immediately.
 No COM interface pointers are ever persisted across function calls.
 """
 
-from contextlib import contextmanager
-from ctypes import c_void_p
-from typing import Generator, List, Optional, Tuple, Union
+from typing import List, Optional, Union
 from uuid import UUID
 
-from winvda._backends import ComDesktopBackend, DesktopBackend, resolve_desktop_uuid
-from winvda._com import ComSession
+from winvda._backends import ComDesktopBackend, DesktopBackend
 from winvda.types import VirtualDesktop
 
 _default_backend = ComDesktopBackend()
@@ -22,25 +19,6 @@ _default_backend = ComDesktopBackend()
 
 def _get_backend(backend: Optional[DesktopBackend] = None) -> DesktopBackend:
     return backend if backend is not None else _default_backend
-
-
-@contextmanager
-def transient_mta_session() -> Generator[Tuple[c_void_p, c_void_p], None, None]:
-    """Context manager for a call-scoped transient MTA COM invocation session.
-
-    Acquires IServiceProvider and IVirtualDesktopManagerInternal from explorer.exe
-    using build-aware IID negotiation, yields them for atomic execution, and
-    guarantees deterministic release of all pointers and COM uninitialization.
-    """
-    with ComSession() as session:
-        p_vdm, _config = _default_backend.acquire_manager(session)
-        with p_vdm:
-            yield (session.service_provider, p_vdm.raw)
-
-
-def _resolve_target_uuid(target: Union[VirtualDesktop, UUID, int, str]) -> UUID:
-    """Normalize a target desktop parameter (object, UUID, number, or string) to a UUID."""
-    return resolve_desktop_uuid(target, get_desktops)
 
 
 def get_desktops(*, _backend: Optional[DesktopBackend] = None) -> List[VirtualDesktop]:

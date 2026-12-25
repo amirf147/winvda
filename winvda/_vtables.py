@@ -19,10 +19,6 @@ IID_IVirtualDesktopPinnedApps = py_uuid_to_guid(uuid.UUID("{4CE81583-1E4C-4632-A
 CLSID_VirtualDesktopPinnedApps = py_uuid_to_guid(uuid.UUID("{B5A399E7-1C87-46B8-88E9-FC5747B171BD}"))
 CLSID_VirtualDesktopManagerInternal = py_uuid_to_guid(uuid.UUID("{C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B}"))
 
-# Notification Service GUIDs
-IID_IVirtualDesktopNotification = py_uuid_to_guid(uuid.UUID("{C17949F0-3DE2-4DD0-BE55-520B342BD7AC}"))
-IID_IVirtualDesktopNotificationService = py_uuid_to_guid(uuid.UUID("{0CD45E71-5278-4ACD-9686-4973EABF45EA}"))
-
 
 @dataclass(frozen=True)
 class ApplicationViewCollectionSlots:

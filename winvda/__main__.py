@@ -4,7 +4,7 @@
 
 import argparse
 import sys
-from typing import List
+from typing import List, Optional
 
 import winvda
 
@@ -150,7 +150,7 @@ def cmd_unpin_app(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: List[str] = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
@@ -266,7 +266,7 @@ def main(argv: List[str] = None) -> int:
     parsed = parser.parse_args(argv)
     if hasattr(parsed, "func"):
         try:
-            return parsed.func(parsed)
+            return int(parsed.func(parsed))
         except winvda.VdaError as e:
             print(f"WinVDA Error: {e}", file=sys.stderr)
             return 1

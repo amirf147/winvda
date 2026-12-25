@@ -3,11 +3,12 @@
 """Low-level Win32 and COM interop bindings via standard library ctypes."""
 
 import ctypes
+import sys
 import uuid
 from ctypes import byref, c_long, c_void_p, wintypes
-from typing import Any, Optional
+from typing import Any, Callable, List, NoReturn, Optional, Tuple
 
-from winvda.errors import ShellUnavailableError, VdaComError, VdaError
+from winvda.errors import ShellUnavailableError, UnsupportedBuildError, VdaComError, VdaError
 
 HRESULT = c_long
 
@@ -67,61 +68,97 @@ class GUID(ctypes.Structure):
     ]
 
 
-# Native DLL loads
-ole32 = ctypes.windll.ole32
-user32 = ctypes.windll.user32
-combase = getattr(ctypes.windll, "combase", ole32)
+class _UnsupportedPlatformLibrary:
+    """Fallback proxy bound when ctypes.windll is unavailable (non-Windows hosts)."""
 
-# Explicit Win32 / COM function signatures (prevents 64-bit HWND truncation and OverflowError)
-ole32.CoInitializeEx.argtypes = [c_void_p, wintypes.DWORD]
-ole32.CoInitializeEx.restype = HRESULT
+    def __init__(self, name: str) -> None:
+        self._name = name
 
-ole32.CoCreateInstance.argtypes = [
-    ctypes.POINTER(GUID),
-    c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(GUID),
-    ctypes.POINTER(c_void_p),
-]
-ole32.CoCreateInstance.restype = HRESULT
+    def __getattr__(self, symbol: str) -> Callable[..., NoReturn]:
+        def _unsupported(*_args: Any, **_kwargs: Any) -> NoReturn:
+            raise UnsupportedBuildError(f"winvda only runs on Windows (win32); cannot invoke {self._name}.{symbol}")
 
-ole32.CoUninitialize.argtypes = []
-ole32.CoUninitialize.restype = None
+        return _unsupported
 
-ole32.CoTaskMemFree.argtypes = [c_void_p]
-ole32.CoTaskMemFree.restype = None
 
-user32.IsWindow.argtypes = [wintypes.HWND]
-user32.IsWindow.restype = wintypes.BOOL
+def _load_win32_libraries(windll: Any) -> Tuple[Any, Any, Any, Any, Any, Any]:
+    """Bind native Win32/COM DLL handles or non-Windows fallback proxies."""
+    if windll is None:
+        return (
+            _UnsupportedPlatformLibrary("ole32"),
+            _UnsupportedPlatformLibrary("user32"),
+            _UnsupportedPlatformLibrary("combase"),
+            None,
+            None,
+            None,
+        )
 
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _ole32 = windll.ole32
+    _user32 = windll.user32
+    _combase = getattr(windll, "combase", _ole32)
 
-user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowTextW.restype = ctypes.c_int
+    # Explicit Win32 / COM function signatures (prevents 64-bit HWND truncation and OverflowError)
+    _ole32.CoInitializeEx.argtypes = [c_void_p, wintypes.DWORD]
+    _ole32.CoInitializeEx.restype = HRESULT
 
-user32.GetForegroundWindow.argtypes = []
-user32.GetForegroundWindow.restype = wintypes.HWND
-
-# Windows Runtime String APIs
-_WindowsGetStringRawBuffer = getattr(combase, "WindowsGetStringRawBuffer", None)
-if _WindowsGetStringRawBuffer:
-    _WindowsGetStringRawBuffer.restype = wintypes.LPCWSTR
-    _WindowsGetStringRawBuffer.argtypes = [c_void_p, ctypes.POINTER(wintypes.UINT)]
-
-_WindowsDeleteString = getattr(combase, "WindowsDeleteString", None)
-if _WindowsDeleteString:
-    _WindowsDeleteString.restype = HRESULT
-    _WindowsDeleteString.argtypes = [c_void_p]
-
-_WindowsCreateString = getattr(combase, "WindowsCreateString", None)
-if _WindowsCreateString:
-    _WindowsCreateString.restype = HRESULT
-    _WindowsCreateString.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.UINT,
+    _ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID),
+        c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(GUID),
         ctypes.POINTER(c_void_p),
     ]
+    _ole32.CoCreateInstance.restype = HRESULT
+
+    _ole32.CoUninitialize.argtypes = []
+    _ole32.CoUninitialize.restype = None
+
+    _ole32.CoTaskMemFree.argtypes = [c_void_p]
+    _ole32.CoTaskMemFree.restype = None
+
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+
+    # Windows Runtime String APIs
+    get_buf = getattr(_combase, "WindowsGetStringRawBuffer", None)
+    if get_buf:
+        get_buf.restype = wintypes.LPCWSTR
+        get_buf.argtypes = [c_void_p, ctypes.POINTER(wintypes.UINT)]
+
+    del_str = getattr(_combase, "WindowsDeleteString", None)
+    if del_str:
+        del_str.restype = HRESULT
+        del_str.argtypes = [c_void_p]
+
+    create_str = getattr(_combase, "WindowsCreateString", None)
+    if create_str:
+        create_str.restype = HRESULT
+        create_str.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.POINTER(c_void_p),
+        ]
+
+    return (_ole32, _user32, _combase, get_buf, del_str, create_str)
+
+
+(
+    ole32,
+    user32,
+    combase,
+    _WindowsGetStringRawBuffer,
+    _WindowsDeleteString,
+    _WindowsCreateString,
+) = _load_win32_libraries(getattr(ctypes, "windll", None) if sys.platform == "win32" else None)
 
 
 def py_uuid_to_guid(u: uuid.UUID) -> GUID:
@@ -160,13 +197,16 @@ def check_hresult(hr: int, context: Optional[str] = None) -> None:
     raise VdaComError(hr & 0xFFFFFFFF, "COM call returned error", context)
 
 
-def call_vtable(ptr: c_void_p, slot: int, restype: Any, argtypes: list, *args: Any) -> Any:
+def call_vtable(ptr: c_void_p, slot: int, restype: Any, argtypes: List[Any], *args: Any) -> Any:
     """Execute a virtual method table slot dispatch on a COM interface pointer."""
+    winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+    if winfunctype is None:
+        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
     if not ptr:
         raise VdaComError(E_POINTER, "Attempted vtable call on null interface pointer")
     vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(c_void_p))).contents
     func_ptr = vtable[slot]
-    proto = ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)
+    proto = winfunctype(restype, c_void_p, *argtypes)
     func = proto(func_ptr)
     return func(ptr, *args)
 
@@ -189,6 +229,8 @@ def safe_release(ptr: Optional[c_void_p]) -> None:
 
 def read_hstring(hstr: c_void_p) -> str:
     """Read a Windows HSTRING into a Python str and free the handle."""
+    if isinstance(combase, _UnsupportedPlatformLibrary):
+        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
     if not hstr or not getattr(hstr, "value", None):
         return ""
     try:
@@ -196,7 +238,7 @@ def read_hstring(hstr: c_void_p) -> str:
             return ""
         length = wintypes.UINT()
         raw = _WindowsGetStringRawBuffer(hstr, byref(length))
-        return raw if raw else ""
+        return str(raw) if raw else ""
     finally:
         if _WindowsDeleteString:
             _WindowsDeleteString(hstr)
@@ -204,6 +246,8 @@ def read_hstring(hstr: c_void_p) -> str:
 
 def create_hstring(text: str) -> c_void_p:
     """Create a Windows HSTRING from a Python str."""
+    if isinstance(combase, _UnsupportedPlatformLibrary):
+        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
     if not _WindowsCreateString:
         return c_void_p()
     out_hstr = c_void_p()
@@ -214,7 +258,11 @@ def create_hstring(text: str) -> c_void_p:
 
 def delete_hstring(hstr: Optional[c_void_p]) -> None:
     """Release an unmanaged Windows HSTRING handle."""
-    if hstr and getattr(hstr, "value", None) and _WindowsDeleteString:
+    if not hstr or not getattr(hstr, "value", None):
+        return
+    if isinstance(combase, _UnsupportedPlatformLibrary):
+        raise UnsupportedBuildError("winvda only runs on Windows (win32)")
+    if _WindowsDeleteString:
         _WindowsDeleteString(hstr)
 
 
