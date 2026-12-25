@@ -71,6 +71,35 @@ def test_move_window_invalid_hwnd():
         winvda.move_window_to_desktop(0xDEADBEEF, 1)
 
 
+def test_live_missing_desktop_uuid_raises_desktop_not_found():
+    from uuid import uuid4
+
+    import pytest
+
+    missing = uuid4()
+    with pytest.raises(winvda.DesktopNotFoundError):
+        winvda.switch_desktop(missing)
+    with pytest.raises(winvda.DesktopNotFoundError):
+        winvda.set_desktop_name(missing, "NonExistent")
+
+
+def test_live_non_view_hwnd_raises_window_not_found():
+    import ctypes
+
+    import pytest
+
+    desktop_hwnd = int(ctypes.windll.user32.GetDesktopWindow())
+    assert desktop_hwnd != 0
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.get_window_view(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.pin_window(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.unpin_window(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.move_window_to_desktop(desktop_hwnd, 1)
+
+
 def test_hstring_lifecycle():
     from winvda._win32 import create_hstring, delete_hstring
 

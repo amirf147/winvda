@@ -27,11 +27,14 @@ from winvda._vtables import (
     IID_IVirtualDesktopPinnedApps,
 )
 from winvda._win32 import (
+    E_ACCESSDENIED,
+    E_ELEMENTNOTFOUND,
     E_FAIL,
     E_NOINTERFACE,
     E_POINTER,
     RPC_S_SERVER_UNAVAILABLE,
     S_OK,
+    TYPE_E_ELEMENTNOTFOUND,
     guid_to_py_uuid,
     py_uuid_to_guid,
 )
@@ -205,9 +208,11 @@ class _FakeShellHarness:
     desktops: List[_FakeDesktopState] = field(default_factory=list)
     current_index: int = 0
     views: List[_FakeViewState] = field(default_factory=list)
+    valid_non_view_hwnds: Set[int] = field(default_factory=set)
     pinned_app_ids: Set[str] = field(default_factory=set)
     fail_find_uuid: Optional[UUID] = None
     fail_avc_hr: Optional[int] = None
+    fail_get_name_hr: Optional[int] = None
     return_null_for_slot: Optional[int] = None
 
     _next_handle: int = 0x10000
@@ -356,7 +361,7 @@ class _FakeShellHarness:
                     out_ptr.value = self._alloc_ptr(self._vd_kind_from_manager(schema), (schema, d))
                     return S_OK
             out_ptr.value = None
-            return S_OK
+            return _signed_hr(TYPE_E_ELEMENTNOTFOUND)
 
         if slot == schema.slot_switch:
             if schema.takes_hwnd:
@@ -431,6 +436,8 @@ class _FakeShellHarness:
         if schema.slot_vd_get_name is not None and slot == schema.slot_vd_get_name:
             # Enforce Win10 ABI: GetName is ONLY valid on IVirtualDesktop2 (from GetAt), never v1 IVirtualDesktop*
             assert kind == "IVirtualDesktop_typed", "Called GetName on raw v1 IVirtualDesktop* pointer"
+            if self.fail_get_name_hr is not None:
+                return _signed_hr(self.fail_get_name_hr)
             if desktop.name:
                 args[0]._obj.value = self.alloc_hstring(desktop.name).value
             else:
@@ -448,7 +455,7 @@ class _FakeShellHarness:
                 if v.hwnd == hwnd:
                     out_ptr.value = self._alloc_ptr("IApplicationView", v)
                     return S_OK
-            return _signed_hr(E_FAIL)
+            return _signed_hr(TYPE_E_ELEMENTNOTFOUND)
         if slot == GT_AVC_GET_VIEWS_BY_Z_ORDER:
             items = [("IApplicationView", v) for v in self.views]
             args[0]._obj.value = self._alloc_ptr("IObjectArray", (guid_to_py_uuid(IID_IApplicationView), items))
@@ -513,6 +520,8 @@ def _patch_harness(monkeypatch, harness: _FakeShellHarness) -> None:
 
     class _FakeUser32:
         def IsWindow(self, hwnd: int) -> int:
+            if hwnd in harness.valid_non_view_hwnds:
+                return 1
             return 1 if any(v.hwnd == hwnd for v in harness.views) else 0
 
     class _FakeOle32:
@@ -882,6 +891,124 @@ def test_pinning_propagates_shell_unavailable_never_masks_transport_errors(monke
 
     with pytest.raises(ShellUnavailableError):
         backend.sync_pinned_apps()
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_missing_desktop_uuid_raises_desktop_not_found_and_no_leaks(monkeypatch):
+    """Regression test for Issue #6: FindDesktop TYPE_E_ELEMENTNOTFOUND -> DesktopNotFoundError."""
+    d1 = uuid4()
+    missing = uuid4()
+    view = _FakeViewState(hwnd=0x4101, title="Editor", aumid="App.Editor", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        views=[view],
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_desktop(missing)
+    with pytest.raises(DesktopNotFoundError):
+        backend.set_desktop_name(missing, "Renamed")
+    with pytest.raises(DesktopNotFoundError):
+        backend.remove_desktop(missing, fallback=d1)
+    with pytest.raises(DesktopNotFoundError):
+        backend.remove_desktop(d1, fallback=missing)
+    with pytest.raises(DesktopNotFoundError):
+        backend.move_window_to_desktop(0x4101, missing)
+
+    # S_OK with null out-pointer on FindDesktop also raises DesktopNotFoundError
+    harness.return_null_for_slot = GT_WIN11_26100.slot_find
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_desktop(d1)
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+
+
+def test_desktop_get_name_propagates_shell_unavailable(monkeypatch):
+    """Regression test for Issue #6: GetName RPC failure raises ShellUnavailableError instead of fallback name."""
+    d1 = uuid4()
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Coding")],
+        fail_get_name_hr=RPC_S_SERVER_UNAVAILABLE,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+
+    with pytest.raises(ShellUnavailableError):
+        backend.get_desktops()
+
+    # Non-transport GetName errors still fall back cleanly to default desktop label
+    harness.fail_get_name_hr = E_FAIL
+    desktops = backend.get_desktops()
+    assert desktops[0].name == "Desktop 1"
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_hstrings == {}
+
+
+def test_non_view_hwnd_consistent_window_not_found_and_preserves_unexpected_com_errors(monkeypatch):
+    """Regression test for Issue #6: unify GetViewForHwnd error mapping across desktop and pinning backends."""
+    d1 = uuid4()
+    non_view_hwnd = 0x5001
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main")],
+        valid_non_view_hwnds={non_view_hwnd},
+    )
+    _patch_harness(monkeypatch, harness)
+
+    desktop_backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+    )
+    pinning_backend = ComPinningBackend(
+        session_factory=harness.make_session,
+        view_service=ComViewService(),
+    )
+
+    # All operations raise WindowNotFoundError on TYPE_E_ELEMENTNOTFOUND (0x8002802B)
+    for fn in (
+        lambda: desktop_backend.move_window_to_desktop(non_view_hwnd, d1),
+        lambda: pinning_backend.get_window_view(non_view_hwnd),
+        lambda: pinning_backend.pin_window(non_view_hwnd),
+        lambda: pinning_backend.unpin_window(non_view_hwnd),
+        lambda: pinning_backend.toggle_pin_window(non_view_hwnd),
+        lambda: pinning_backend.pin_app(non_view_hwnd),
+        lambda: pinning_backend.unpin_app(non_view_hwnd),
+        lambda: pinning_backend.toggle_pin_app(non_view_hwnd),
+    ):
+        with pytest.raises(WindowNotFoundError):
+            fn()
+
+    # E_ELEMENTNOTFOUND and E_FAIL also map to WindowNotFoundError
+    for hr in (E_ELEMENTNOTFOUND, E_FAIL):
+        harness.fail_avc_hr = hr
+        with pytest.raises(WindowNotFoundError):
+            pinning_backend.pin_window(non_view_hwnd)
+
+    # Unexpected COM errors (E_ACCESSDENIED, E_NOINTERFACE) must raise VdaComError, NOT WindowNotFoundError
+    for hr in (E_ACCESSDENIED, E_NOINTERFACE):
+        harness.fail_avc_hr = hr
+        with pytest.raises(VdaComError) as exc_info:
+            pinning_backend.get_window_view(non_view_hwnd)
+        assert exc_info.value.hresult == hr
+        with pytest.raises(VdaComError) as exc_info:
+            pinning_backend.pin_window(non_view_hwnd)
+        assert exc_info.value.hresult == hr
 
     assert harness.alive_ptrs == {}
     assert harness.alive_cotaskmem == {}
