@@ -12,20 +12,13 @@ It implements the native Task View execution path discovered in twinui.pcshell.d
 3. Desktop switch synchronization via sync_pinned_apps().
 """
 
-from contextlib import contextmanager
-from ctypes import c_void_p
-from typing import Generator, Optional, Tuple
+from typing import Optional
 
 from winvda._backends import (
     ComPinningBackend,
     ComViewService,
     PinningBackend,
     normalize_base_app_id,
-)
-from winvda._com import ComSession
-from winvda._vtables import (
-    CLSID_VirtualDesktopPinnedApps,
-    IID_IVirtualDesktopPinnedApps,
 )
 from winvda.types import WindowView
 
@@ -35,19 +28,6 @@ _default_backend = ComPinningBackend(view_service=_default_view_service)
 
 def _get_backend(backend: Optional[PinningBackend] = None) -> PinningBackend:
     return backend if backend is not None else _default_backend
-
-
-@contextmanager
-def transient_pinning_session() -> Generator[Tuple[c_void_p, c_void_p, c_void_p], None, None]:
-    """Call-scoped transient session acquiring IServiceProvider, PinnedApps, and ViewCollection."""
-    with ComSession() as session:
-        with session.query_service(
-            CLSID_VirtualDesktopPinnedApps,
-            IID_IVirtualDesktopPinnedApps,
-            "QueryService(IVirtualDesktopPinnedApps)",
-        ) as p_pinned:
-            with _default_view_service.acquire_collection(session) as p_avc:
-                yield (session.service_provider, p_pinned.raw, p_avc.raw)
 
 
 def get_window_view(hwnd: int, *, _backend: Optional[PinningBackend] = None) -> WindowView:
@@ -118,7 +98,6 @@ __all__ = [
     "sync_pinned_apps",
     "toggle_pin_app",
     "toggle_pin_window",
-    "transient_pinning_session",
     "unpin_app",
     "unpin_window",
 ]

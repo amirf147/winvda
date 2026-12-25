@@ -30,16 +30,22 @@ This guide details the development workflow, quality gates, and patch submission
 Every change must pass the following validation sequence before submitting a pull request:
 
 ### Step 1: Run the Test Suite
-Execute integration and unit tests:
+Execute deterministic unit tests (live desktop tests are excluded by default):
 ```powershell
 py -3.10 -m pytest -v
 ```
+To execute live integration tests against the running Windows Shell (mutates virtual desktops temporarily):
+```powershell
+py -3.10 -m pytest -v -m live
+```
 
-### Step 2: Code Quality and Formatting Checks
-Run the Ruff linter and format checker:
+### Step 2: Code Quality, Formatting, and Static Typing Checks
+Run the Ruff linter, format checker, and `mypy` type checker:
 ```powershell
 py -3.10 -m ruff check .
 py -3.10 -m ruff format --check .
+py -3.10 -m mypy winvda
+py -3.10 -m mypy --platform linux winvda
 ```
 To reformat code automatically:
 ```powershell

@@ -2,12 +2,21 @@
 # Copyright (c) 2026 Amir Farhadi
 """Unit tests for RAII COM primitives, Win32 ctypes signatures, and ComSession semantics."""
 
+import ctypes
+import importlib
+import os
+import subprocess
+import sys
 from ctypes import c_void_p
+from pathlib import Path
 
 import pytest
 
+import winvda
 import winvda._com as com_mod
 import winvda._win32 as win32_mod
+import winvda.engine as engine_mod
+import winvda.pinning as pinning_mod
 from winvda._vtables import CONFIG_26100, CLSID_VirtualDesktopManagerInternal
 from winvda._win32 import (
     E_FAIL,
@@ -17,10 +26,16 @@ from winvda._win32 import (
     RPC_S_SERVER_UNAVAILABLE,
     S_FALSE,
     S_OK,
+    _load_win32_libraries,
+    _UnsupportedPlatformLibrary,
+    call_vtable,
+    create_hstring,
+    delete_hstring,
     get_foreground_window,
+    read_hstring,
     user32,
 )
-from winvda.errors import ShellUnavailableError, VdaComError
+from winvda.errors import ShellUnavailableError, UnsupportedBuildError, VdaComError
 
 
 def test_com_ptr_lifecycle_and_detach(monkeypatch):
@@ -219,3 +234,111 @@ def test_iter_object_array_propagates_nointerface_and_shell_unavailable(monkeypa
     assert list(com_mod.iter_object_array(c_void_p(0x10), CONFIG_26100.desktop_iid, strict=False)) == []
     with pytest.raises(VdaComError):
         list(com_mod.iter_object_array(c_void_p(0x10), CONFIG_26100.desktop_iid, strict=True))
+
+
+def test_non_windows_win32_guards_raise_unsupported_build_error(monkeypatch):
+    fake_ole32, fake_user32, fake_combase, get_buf, del_str, create_str = _load_win32_libraries(None)
+    assert isinstance(fake_ole32, _UnsupportedPlatformLibrary)
+    assert isinstance(fake_user32, _UnsupportedPlatformLibrary)
+    assert isinstance(fake_combase, _UnsupportedPlatformLibrary)
+    assert (get_buf, del_str, create_str) == (None, None, None)
+
+    with pytest.raises(UnsupportedBuildError):
+        fake_ole32.CoInitializeEx(None, 0)
+    with pytest.raises(UnsupportedBuildError):
+        fake_user32.IsWindow(1)
+    with pytest.raises(UnsupportedBuildError):
+        fake_user32.GetForegroundWindow()
+
+    monkeypatch.setattr(win32_mod, "combase", fake_combase)
+    with pytest.raises(UnsupportedBuildError):
+        create_hstring("Desktop")
+    with pytest.raises(UnsupportedBuildError):
+        read_hstring(c_void_p(0x10))
+    with pytest.raises(UnsupportedBuildError):
+        delete_hstring(c_void_p(0x10))
+    delete_hstring(None)
+
+    monkeypatch.delattr(ctypes, "WINFUNCTYPE", raising=False)
+    with pytest.raises(UnsupportedBuildError):
+        call_vtable(c_void_p(0x10), 0, ctypes.c_long, [])
+
+
+def test_non_windows_import_and_invocation_in_clean_subprocess():
+    repo_root = Path(__file__).resolve().parent.parent
+    script = """
+import ctypes
+import sys
+
+sys.platform = "linux"
+for attr in ("windll", "WINFUNCTYPE"):
+    if hasattr(ctypes, attr):
+        delattr(ctypes, attr)
+
+import winvda
+
+calls = [
+    lambda: winvda.get_desktops(),
+    lambda: winvda.get_current_desktop(),
+    lambda: winvda.get_foreground_window(),
+    lambda: winvda.pin_window(1),
+    lambda: winvda.unpin_window(1),
+    lambda: winvda.toggle_pin_window(1),
+    lambda: winvda.pin_app(1),
+    lambda: winvda.unpin_app(1),
+    lambda: winvda.toggle_pin_app(1),
+    lambda: winvda.get_window_view(1),
+    lambda: winvda.move_window_to_desktop(1, 1),
+    lambda: winvda.sync_pinned_apps(),
+]
+for fn in calls:
+    try:
+        fn()
+    except winvda.UnsupportedBuildError:
+        continue
+    raise AssertionError("Expected UnsupportedBuildError on non-Windows platform")
+"""
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_dead_stubs_removed_and_public_api_preserved():
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("winvda.events")
+
+    assert not hasattr(engine_mod, "transient_mta_session")
+    assert not hasattr(engine_mod, "_resolve_target_uuid")
+    assert not hasattr(pinning_mod, "transient_pinning_session")
+    assert "transient_pinning_session" not in pinning_mod.__all__
+
+    expected_public_apis = {
+        "get_desktops",
+        "get_current_desktop",
+        "switch_desktop",
+        "create_desktop",
+        "remove_desktop",
+        "set_desktop_name",
+        "move_window_to_desktop",
+        "get_window_view",
+        "is_window_pinned",
+        "pin_window",
+        "unpin_window",
+        "toggle_pin_window",
+        "is_app_pinned",
+        "pin_app",
+        "unpin_app",
+        "toggle_pin_app",
+        "sync_pinned_apps",
+        "normalize_base_app_id",
+        "get_foreground_window",
+    }
+    for name in expected_public_apis:
+        assert name in winvda.__all__
+        assert callable(getattr(winvda, name))

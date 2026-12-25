@@ -17,6 +17,7 @@ IGNORED_DIRS = {
     ".vscode",
     "node_modules",
     ".ruff_cache",
+    ".mypy_cache",
     ".pytest_cache",
     ".venv",
     "venv",

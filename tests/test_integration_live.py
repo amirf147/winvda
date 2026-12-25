@@ -2,7 +2,14 @@
 # Copyright (c) 2026 Amir Farhadi
 """Live integration tests executed against running Windows Shell."""
 
+import ctypes
+from uuid import UUID, uuid4
+
+import pytest
+
 import winvda
+
+pytestmark = pytest.mark.live
 
 
 def test_live_get_desktops():
@@ -28,8 +35,6 @@ def test_live_sync_pinned_apps():
 
 
 def test_live_get_window_view_resolves_desktop_id():
-    from uuid import UUID
-
     hwnd = winvda.get_foreground_window()
     assert isinstance(hwnd, int)
     if hwnd:
@@ -65,17 +70,11 @@ def test_live_desktop_create_rename_remove():
 
 
 def test_move_window_invalid_hwnd():
-    import pytest
-
     with pytest.raises(winvda.WindowNotFoundError):
         winvda.move_window_to_desktop(0xDEADBEEF, 1)
 
 
 def test_live_missing_desktop_uuid_raises_desktop_not_found():
-    from uuid import uuid4
-
-    import pytest
-
     missing = uuid4()
     with pytest.raises(winvda.DesktopNotFoundError):
         winvda.switch_desktop(missing)
@@ -84,10 +83,6 @@ def test_live_missing_desktop_uuid_raises_desktop_not_found():
 
 
 def test_live_non_view_hwnd_raises_window_not_found():
-    import ctypes
-
-    import pytest
-
     desktop_hwnd = int(ctypes.windll.user32.GetDesktopWindow())
     assert desktop_hwnd != 0
     with pytest.raises(winvda.WindowNotFoundError):
