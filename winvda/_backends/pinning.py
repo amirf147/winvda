@@ -131,11 +131,7 @@ class ComPinningBackend:
         with self._session_factory() as session:
             with self._acquire_pinned_apps(session) as p_pinned:
                 with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(
-                        p_avc.raw,
-                        hwnd,
-                        missing_as_window_error=True,
-                    ) as p_view:
+                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
                         raw_app_id = self._views.get_app_user_model_id(p_view.raw)
                         base_app_id = normalize_base_app_id(raw_app_id)
                         desktop_id = self._views.get_virtual_desktop_id(p_view.raw)
@@ -183,11 +179,7 @@ class ComPinningBackend:
         with self._session_factory() as session:
             with self._acquire_pinned_apps(session) as p_pinned:
                 with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(
-                        p_avc.raw,
-                        hwnd,
-                        missing_as_window_error=True,
-                    ) as p_view:
+                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
                         if self._is_view_pinned_raw(p_pinned.raw, p_view.raw):
                             self._unpin_view_raw(p_pinned.raw, p_view.raw)
                             return False
@@ -202,11 +194,7 @@ class ComPinningBackend:
         with self._session_factory() as session:
             with self._acquire_pinned_apps(session) as p_pinned:
                 with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(
-                        p_avc.raw,
-                        hwnd,
-                        missing_as_window_error=True,
-                    ) as p_view:
+                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
                         raw_app_id = self._views.get_app_user_model_id(p_view.raw)
                         base_id = normalize_base_app_id(raw_app_id)
                         self._apply_app_pin_in_session(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=True)
@@ -219,11 +207,7 @@ class ComPinningBackend:
         with self._session_factory() as session:
             with self._acquire_pinned_apps(session) as p_pinned:
                 with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(
-                        p_avc.raw,
-                        hwnd,
-                        missing_as_window_error=True,
-                    ) as p_view:
+                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
                         raw_app_id = self._views.get_app_user_model_id(p_view.raw)
                         base_id = normalize_base_app_id(raw_app_id)
                         self._apply_app_pin_in_session(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=False)
@@ -236,11 +220,7 @@ class ComPinningBackend:
         with self._session_factory() as session:
             with self._acquire_pinned_apps(session) as p_pinned:
                 with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(
-                        p_avc.raw,
-                        hwnd,
-                        missing_as_window_error=True,
-                    ) as p_view:
+                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
                         raw_app_id = self._views.get_app_user_model_id(p_view.raw)
                         base_id = normalize_base_app_id(raw_app_id)
                         currently_pinned = (

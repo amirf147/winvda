@@ -22,8 +22,10 @@ from winvda._vtables import (
     IID_IApplicationViewCollection,
 )
 from winvda._win32 import (
+    E_FAIL,
     GUID,
     HRESULT,
+    MISSING_ELEMENT_HRESULTS,
     call_vtable,
     check_hresult,
     guid_to_py_uuid,
@@ -33,6 +35,8 @@ from winvda._win32 import (
     safe_release,
 )
 from winvda.errors import WindowNotFoundError
+
+_MISSING_VIEW_HRESULTS = MISSING_ELEMENT_HRESULTS | {E_FAIL}
 
 
 def normalize_base_app_id(app_id: Optional[str]) -> Optional[str]:
@@ -67,8 +71,6 @@ class ComViewService:
         self,
         p_avc: c_void_p,
         hwnd: int,
-        *,
-        missing_as_window_error: bool = False,
     ) -> ComPtr:
         """Resolve an IApplicationView pointer for a given top-level HWND."""
         p_view = c_void_p()
@@ -84,8 +86,9 @@ class ComViewService:
             if p_view:
                 safe_release(p_view)
             raise_if_shell_unavailable(hr, "IApplicationViewCollection::GetViewForHwnd")
-            if missing_as_window_error:
-                raise WindowNotFoundError(f"Window {hwnd:#x} has no managed shell view (HRESULT {hr & 0xFFFFFFFF:#x})")
+            unsigned_hr = hr & 0xFFFFFFFF
+            if unsigned_hr in _MISSING_VIEW_HRESULTS:
+                raise WindowNotFoundError(f"Window {hwnd:#x} has no managed shell view (HRESULT 0x{unsigned_hr:08X})")
             check_hresult(hr, "IApplicationViewCollection::GetViewForHwnd")
 
         if not p_view:

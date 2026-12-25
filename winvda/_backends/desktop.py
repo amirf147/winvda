@@ -26,13 +26,16 @@ from winvda._win32 import (
     E_POINTER,
     GUID,
     HRESULT,
+    MISSING_ELEMENT_HRESULTS,
     call_vtable,
     check_hresult,
     delete_hstring,
     guid_to_py_uuid,
     is_hresult_success,
     py_uuid_to_guid,
+    raise_if_shell_unavailable,
     read_hstring,
+    safe_release,
     user32,
 )
 from winvda.errors import (
@@ -179,6 +182,7 @@ class ComDesktopBackend:
         if not is_hresult_success(hr_name):
             if hstr:
                 delete_hstring(hstr)
+            raise_if_shell_unavailable(hr_name, "IVirtualDesktop::GetName")
             return ""
         return read_hstring(hstr) if hstr else ""
 
@@ -240,7 +244,16 @@ class ComDesktopBackend:
             byref(c_guid),
             byref(p_vd),
         )
-        check_hresult(hr_find, context)
+        if not is_hresult_success(hr_find):
+            if p_vd:
+                safe_release(p_vd)
+            raise_if_shell_unavailable(hr_find, context)
+            unsigned_hr = hr_find & 0xFFFFFFFF
+            if unsigned_hr in MISSING_ELEMENT_HRESULTS:
+                raise DesktopNotFoundError(
+                    f"Virtual desktop {desktop_id} not found by shell (HRESULT 0x{unsigned_hr:08X})"
+                )
+            check_hresult(hr_find, context)
         if not p_vd:
             raise DesktopNotFoundError(f"Virtual desktop {desktop_id} not found by shell")
         return ComPtr(p_vd)
