@@ -36,16 +36,35 @@ def test_all_configs_integrity():
     for cfg in ALL_CONFIGS:
         assert cfg.build_min > 0
         assert cfg.build_max >= cfg.build_min
+        assert cfg.ubr_min >= 0
+        if cfg.build_min == cfg.build_max and cfg.ubr_max is not None:
+            assert cfg.ubr_min <= cfg.ubr_max
+        assert cfg.windows_version in (10, 11)
         assert cfg.slot_get_count == 3
         assert cfg.slot_vd_get_id == 4
         assert cfg.name
 
-    assert CONFIG_14393.build_min == 14393
-    assert CONFIG_19041.build_min == 19041
-    assert CONFIG_22000.build_min == 22000
-    assert CONFIG_22621.build_min == 22621
-    assert CONFIG_22631.build_min == 22631
-    assert CONFIG_26100.build_min == 26100
+    assert (CONFIG_14393.build_min, CONFIG_14393.ubr_min) == (14393, 0)
+    assert (CONFIG_14393.build_max, CONFIG_14393.ubr_max) == (19040, None)
+    assert (CONFIG_19041.build_min, CONFIG_19041.ubr_min) == (19041, 0)
+    assert (CONFIG_19041.build_max, CONFIG_19041.ubr_max) == (21999, None)
+    assert (CONFIG_22000.build_min, CONFIG_22000.ubr_min) == (22000, 0)
+    assert (CONFIG_22000.build_max, CONFIG_22000.ubr_max) == (22621, 2214)
+    assert (CONFIG_22621.build_min, CONFIG_22621.ubr_min) == (22621, 2215)
+    assert (CONFIG_22621.build_max, CONFIG_22621.ubr_max) == (22630, None)
+    assert (CONFIG_22631.build_min, CONFIG_22631.ubr_min) == (22631, 0)
+    assert (CONFIG_22631.build_max, CONFIG_22631.ubr_max) == (22631, 3084)
+    assert (CONFIG_26100.build_min, CONFIG_26100.ubr_min) == (22631, 3085)
+    assert (CONFIG_26100.build_max, CONFIG_26100.ubr_max) == (99999, None)
+
+    # Consecutive configs (descending) partition the supported (build, ubr) space without gaps or overlaps.
+    for newer, older in zip(ALL_CONFIGS, ALL_CONFIGS[1:]):
+        if older.ubr_max is None:
+            assert newer.build_min == older.build_max + 1
+            assert newer.ubr_min == 0
+        else:
+            assert newer.build_min == older.build_max
+            assert newer.ubr_min == older.ubr_max + 1
 
 
 def test_win10_2004_22h2_uses_v2_naming_interfaces():
@@ -77,6 +96,7 @@ def test_win11_22000_accounts_for_get_all_current_desktops_at_slot_7():
 def test_view_and_pinned_slot_tables():
     assert APP_VIEW_COLLECTION_SLOTS.get_views_by_z_order == 4
     assert APP_VIEW_COLLECTION_SLOTS.get_view_for_hwnd == 6
+    assert APP_VIEW_SLOTS.get_thumbnail_window == 9
     assert APP_VIEW_SLOTS.get_app_user_model_id == 17
     assert APP_VIEW_SLOTS.get_virtual_desktop_id == 25
     assert PINNED_APPS_SLOTS.is_app_id_pinned == 3
@@ -95,18 +115,48 @@ def test_view_and_pinned_slot_tables():
         (18363, 0, CONFIG_14393, CONFIG_19041),
         (22000, 1000, CONFIG_22000, CONFIG_22621),
         (22621, 1000, CONFIG_22000, CONFIG_22621),
+        (22621, 2214, CONFIG_22000, CONFIG_22621),
         (22621, 2215, CONFIG_22621, CONFIG_22000),
         (22621, 0, CONFIG_22621, CONFIG_22000),
         (22631, 2861, CONFIG_22631, CONFIG_26100),
+        (22631, 3084, CONFIG_22631, CONFIG_26100),
         (22631, 3085, CONFIG_26100, CONFIG_22631),
+        (22631, 0, CONFIG_26100, CONFIG_22631),
         (26100, 1, CONFIG_26100, CONFIG_22631),
         (26300, 0, CONFIG_26100, CONFIG_22631),
+        (100000, 0, CONFIG_26100, CONFIG_22631),
     ],
 )
 def test_rank_configs_for_build(build, ubr, expected_first, expected_second):
     ranked = rank_configs_for_build(build, ubr)
+    assert len(ranked) == len(ALL_CONFIGS)
+    assert len({id(cfg) for cfg in ranked}) == len(ALL_CONFIGS)
     assert ranked[0] is expected_first
     assert ranked[1] is expected_second
+    if build <= CONFIG_26100.build_max:
+        assert ranked[0].matches(build, ubr)
+
+
+def test_build_vtable_config_matches_and_version_distance():
+    assert CONFIG_22000.matches(22621, 2214) is True
+    assert CONFIG_22000.matches(22621, 2215) is False
+    assert CONFIG_22621.matches(22621, 2214) is False
+    assert CONFIG_22621.matches(22621, 2215) is True
+    assert CONFIG_22621.version_distance(22621, 2214) == (0, 1)
+    assert CONFIG_22000.version_distance(22621, 2215) == (0, 1)
+
+    assert CONFIG_22631.matches(22631, 3084) is True
+    assert CONFIG_22631.matches(22631, 3085) is False
+    assert CONFIG_26100.matches(22631, 3084) is False
+    assert CONFIG_26100.matches(22631, 3085) is True
+    assert CONFIG_26100.version_distance(22631, 3084) == (0, 1)
+    assert CONFIG_22631.version_distance(22631, 3085) == (0, 1)
+
+    # Unknown UBR (ubr == 0) matches build tier without rejecting on UBR bounds
+    assert CONFIG_22621.matches(22621, 0) is True
+    assert CONFIG_22000.matches(22621, 0) is True
+    assert CONFIG_26100.matches(22631, 0) is True
+    assert CONFIG_22631.matches(22631, 0) is True
 
 
 def test_rank_configs_unsupported_build():

@@ -32,6 +32,7 @@ class ApplicationViewCollectionSlots:
 class ApplicationViewSlots:
     """Vtable slot indices for IApplicationView (inherits IInspectable, slots 0..5)."""
 
+    get_thumbnail_window: int = 9
     get_app_user_model_id: int = 17
     get_virtual_desktop_id: int = 25
 
@@ -85,14 +86,44 @@ class BuildVtableConfig:
     slot_vd_get_id: int
     slot_vd_get_name: Optional[int]
 
-    # Optional UBR and count-parameter metadata
+    # Optional UBR, OS generation, and count-parameter metadata
     ubr_min: int = 0
     ubr_max: Optional[int] = None
+    windows_version: int = 11
     get_count_takes_hwnd: bool = False
+
+    def matches(self, build: int, ubr: int = 0) -> bool:
+        """Return True if (build, ubr) falls within this schema's build/UBR range.
+
+        When ubr <= 0 (unknown or omitted), UBR thresholds are not enforced so
+        matching falls back to inclusive build bounds.
+        """
+        if build < self.build_min or build > self.build_max:
+            return False
+        if ubr > 0:
+            if build == self.build_min and ubr < self.ubr_min:
+                return False
+            if build == self.build_max and self.ubr_max is not None and ubr > self.ubr_max:
+                return False
+        return True
+
+    def version_distance(self, build: int, ubr: int = 0) -> Tuple[int, int]:
+        """Return (build_distance, ubr_distance) from (build, ubr) to this schema's range."""
+        if self.matches(build, ubr):
+            return (0, 0)
+        if build < self.build_min:
+            return (self.build_min - build, self.ubr_min)
+        if build > self.build_max:
+            return (build - self.build_max, 0)
+        if build == self.build_min and ubr < self.ubr_min:
+            return (0, self.ubr_min - ubr)
+        if build == self.build_max and self.ubr_max is not None and ubr > self.ubr_max:
+            return (0, ubr - self.ubr_max)
+        return (0, 0)
 
 
 CONFIG_26100 = BuildVtableConfig(
-    build_min=26100,
+    build_min=22631,
     build_max=99999,
     name="Windows 11 23H2 (KB5034765+) / 24H2+ (Build 26100+)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{53F5CA0B-158F-4124-900C-057158060B27}")),
@@ -112,11 +143,12 @@ CONFIG_26100 = BuildVtableConfig(
     create_desktop_takes_hwnd=False,
     slot_vd_get_id=4,
     slot_vd_get_name=5,
+    ubr_min=3085,
 )
 
 CONFIG_22631 = BuildVtableConfig(
     build_min=22631,
-    build_max=26099,
+    build_max=22631,
     name="Windows 11 23H2 (Build 22631)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{4970BA3D-FD4E-4647-BEA3-D89076EF4B9C}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{3F07F4BE-B107-441A-AF0F-39D82529072C}")),
@@ -164,7 +196,7 @@ CONFIG_22621 = BuildVtableConfig(
 
 CONFIG_22000 = BuildVtableConfig(
     build_min=22000,
-    build_max=22620,
+    build_max=22621,
     name="Windows 11 21H2 / Early 22H2 (Build 22000)",
     manager_iid=py_uuid_to_guid(uuid.UUID("{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}")),
     desktop_iid=py_uuid_to_guid(uuid.UUID("{536D3495-B208-4CC9-AE26-DE8111275BF8}")),
@@ -184,6 +216,7 @@ CONFIG_22000 = BuildVtableConfig(
     create_desktop_takes_hwnd=True,
     slot_vd_get_id=4,
     slot_vd_get_name=6,
+    ubr_max=2214,
     get_count_takes_hwnd=True,
 )
 
@@ -208,6 +241,7 @@ CONFIG_19041 = BuildVtableConfig(
     create_desktop_takes_hwnd=False,
     slot_vd_get_id=4,
     slot_vd_get_name=5,
+    windows_version=10,
 )
 
 CONFIG_14393 = BuildVtableConfig(
@@ -231,6 +265,7 @@ CONFIG_14393 = BuildVtableConfig(
     create_desktop_takes_hwnd=False,
     slot_vd_get_id=4,
     slot_vd_get_name=None,
+    windows_version=10,
 )
 
 ALL_CONFIGS: List[BuildVtableConfig] = [
@@ -272,29 +307,30 @@ def rank_configs_for_build(build: int, ubr: int = 0) -> List[BuildVtableConfig]:
     Index 0 is the fast-path primary schema; remaining entries are ordered fallbacks
     probed only when IServiceProvider::QueryService returns E_NOINTERFACE.
     """
-    if build < CONFIG_14393.build_min:
+    min_supported = min(cfg.build_min for cfg in ALL_CONFIGS)
+    if build < min_supported:
         raise UnsupportedBuildError(f"Windows build {build} is not supported by winvda")
 
-    if build >= 26100:
-        return [CONFIG_26100, CONFIG_22631, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
+    order_index = {id(cfg): idx for idx, cfg in enumerate(ALL_CONFIGS)}
+    matching = [cfg for cfg in ALL_CONFIGS if cfg.matches(build, ubr)]
+    if matching:
+        target_version = matching[0].windows_version
+    else:
+        closest = min(
+            ALL_CONFIGS,
+            key=lambda cfg: (cfg.version_distance(build, ubr), order_index[id(cfg)]),
+        )
+        target_version = closest.windows_version
 
-    if build >= 22631:
-        if ubr >= 3085:
-            return [CONFIG_26100, CONFIG_22631, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
-        return [CONFIG_22631, CONFIG_26100, CONFIG_22621, CONFIG_22000, CONFIG_19041, CONFIG_14393]
-
-    if build >= 22621:
-        if 0 < ubr < 2215:
-            return [CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
-        return [CONFIG_22621, CONFIG_22000, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
-
-    if build >= 22000:
-        return [CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100, CONFIG_19041, CONFIG_14393]
-
-    if build >= 19041:
-        return [CONFIG_19041, CONFIG_14393, CONFIG_22000, CONFIG_22621, CONFIG_22631, CONFIG_26100]
-
-    return [CONFIG_14393, CONFIG_19041]
+    return sorted(
+        ALL_CONFIGS,
+        key=lambda cfg: (
+            0 if cfg.matches(build, ubr) else 1,
+            0 if cfg.windows_version == target_version else 1,
+            cfg.version_distance(build, ubr),
+            order_index[id(cfg)],
+        ),
+    )
 
 
 def get_active_build_config() -> BuildVtableConfig:

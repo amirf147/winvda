@@ -27,6 +27,12 @@ from winvda.errors import WindowNotFoundError
 from winvda.types import WindowView
 
 
+def _validate_hwnd(hwnd: int) -> None:
+    """Reject invalid or destroyed HWNDs before invoking Shell COM."""
+    if not user32.IsWindow(hwnd):
+        raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+
+
 class ComPinningBackend:
     """Stateless COM adapter implementing PinningBackend in single-session scopes."""
 
@@ -41,7 +47,8 @@ class ComPinningBackend:
         self._views = view_service or ComViewService()
         self._slots = pinned_slots
 
-    def _acquire_pinned_apps(self, session: ComSession) -> ComPtr:
+    def acquire_pinned_apps(self, session: ComSession) -> ComPtr:
+        """Acquire IVirtualDesktopPinnedApps from an active ComSession."""
         return session.query_service(
             CLSID_VirtualDesktopPinnedApps,
             IID_IVirtualDesktopPinnedApps,
@@ -78,6 +85,17 @@ class ComPinningBackend:
             return False
         return bool(is_ap.value)
 
+    def _is_app_pinned_for_view(
+        self,
+        p_pinned: c_void_p,
+        p_view: c_void_p,
+        base_id: Optional[str],
+    ) -> bool:
+        """Evaluate effective app-pinned state, falling back to view state when AUMID is absent."""
+        if base_id:
+            return self._is_app_id_pinned_raw(p_pinned, base_id)
+        return self._is_view_pinned_raw(p_pinned, p_view)
+
     def _pin_view_raw(self, p_pinned: c_void_p, p_view: c_void_p, *, check: bool = True) -> int:
         hr = call_vtable(p_pinned, self._slots.pin_view, HRESULT, [c_void_p], p_view)
         if check:
@@ -94,7 +112,7 @@ class ComPinningBackend:
             raise_if_shell_unavailable(hr, "IVirtualDesktopPinnedApps::UnpinView")
         return int(hr)
 
-    def _apply_app_pin_in_session(
+    def _apply_app_pin_raw(
         self,
         p_pinned: c_void_p,
         p_avc: c_void_p,
@@ -123,128 +141,187 @@ class ComPinningBackend:
                 else:
                     self._unpin_view_raw(p_pinned, sub_view.raw, check=False)
 
+    def build_window_view(self, p_pinned: c_void_p, p_view: c_void_p, hwnd: int) -> WindowView:
+        """Construct an immutable WindowView snapshot from active COM pointers."""
+        raw_app_id = self._views.get_app_user_model_id(p_view)
+        base_app_id = normalize_base_app_id(raw_app_id)
+        desktop_id = self._views.get_virtual_desktop_id(p_view)
+        is_pinned = self._is_view_pinned_raw(p_pinned, p_view)
+        is_app_pinned = self._is_app_id_pinned_raw(p_pinned, base_app_id) if base_app_id else is_pinned
+        title = get_window_title(hwnd)
+
+        return WindowView(
+            hwnd=hwnd,
+            title=title,
+            app_id=raw_app_id,
+            base_app_id=base_app_id,
+            desktop_id=desktop_id,
+            is_pinned=is_pinned,
+            is_app_pinned=is_app_pinned,
+        )
+
+    def get_window_view_in_session(self, session: ComSession, hwnd: int) -> WindowView:
+        """Retrieve a WindowView snapshot for hwnd inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    return self.build_window_view(p_pinned.raw, p_view.raw, hwnd)
+
+    def is_window_pinned_in_session(self, session: ComSession, hwnd: int) -> bool:
+        """Check whether an individual window is pinned inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    return self._is_view_pinned_raw(p_pinned.raw, p_view.raw)
+
+    def is_app_pinned_in_session(self, session: ComSession, hwnd: int) -> bool:
+        """Check whether the application owning hwnd is pinned inside an active ComSession.
+
+        Falls back to view-level pinned state when the window has no AUMID, matching
+        pin_app(), unpin_app(), and toggle_pin_app().
+        """
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    raw_app_id = self._views.get_app_user_model_id(p_view.raw)
+                    base_id = normalize_base_app_id(raw_app_id)
+                    return self._is_app_pinned_for_view(p_pinned.raw, p_view.raw, base_id)
+
+    def pin_window_in_session(self, session: ComSession, hwnd: int) -> None:
+        """Pin an individual window inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    self._pin_view_raw(p_pinned.raw, p_view.raw)
+
+    def unpin_window_in_session(self, session: ComSession, hwnd: int) -> None:
+        """Unpin an individual window inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    self._unpin_view_raw(p_pinned.raw, p_view.raw)
+
+    def toggle_pin_window_in_session(self, session: ComSession, hwnd: int) -> bool:
+        """Toggle the pinned state of an individual window inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    if self._is_view_pinned_raw(p_pinned.raw, p_view.raw):
+                        self._unpin_view_raw(p_pinned.raw, p_view.raw)
+                        return False
+                    self._pin_view_raw(p_pinned.raw, p_view.raw)
+                    return True
+
+    def pin_app_in_session(self, session: ComSession, hwnd: int) -> None:
+        """Pin an entire application and its active sibling views inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    raw_app_id = self._views.get_app_user_model_id(p_view.raw)
+                    base_id = normalize_base_app_id(raw_app_id)
+                    self._apply_app_pin_raw(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=True)
+
+    def unpin_app_in_session(self, session: ComSession, hwnd: int) -> None:
+        """Unpin an entire application and its active sibling views inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    raw_app_id = self._views.get_app_user_model_id(p_view.raw)
+                    base_id = normalize_base_app_id(raw_app_id)
+                    self._apply_app_pin_raw(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=False)
+
+    def toggle_pin_app_in_session(self, session: ComSession, hwnd: int) -> bool:
+        """Toggle the pinned state of an entire application inside an active ComSession."""
+        _validate_hwnd(hwnd)
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    raw_app_id = self._views.get_app_user_model_id(p_view.raw)
+                    base_id = normalize_base_app_id(raw_app_id)
+                    currently_pinned = self._is_app_pinned_for_view(p_pinned.raw, p_view.raw, base_id)
+                    new_state = not currently_pinned
+                    self._apply_app_pin_raw(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=new_state)
+                    return new_state
+
+    def sync_pinned_apps_in_session(self, session: ComSession) -> int:
+        """Reconcile newly opened secondary windows of pinned apps inside an active ComSession."""
+        synced_count = 0
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                for sub_view in self._views.iter_views_by_z_order(p_avc.raw):
+                    if self._is_view_pinned_raw(p_pinned.raw, sub_view.raw):
+                        continue
+                    sub_raw = self._views.get_app_user_model_id(sub_view.raw)
+                    base_id = normalize_base_app_id(sub_raw)
+                    if base_id and self._is_app_id_pinned_raw(p_pinned.raw, base_id):
+                        hr = self._pin_view_raw(p_pinned.raw, sub_view.raw, check=False)
+                        if is_hresult_success(hr):
+                            synced_count += 1
+        return synced_count
+
     def get_window_view(self, hwnd: int) -> WindowView:
         """Retrieve the WindowView snapshot for a specific top-level window handle."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        raw_app_id = self._views.get_app_user_model_id(p_view.raw)
-                        base_app_id = normalize_base_app_id(raw_app_id)
-                        desktop_id = self._views.get_virtual_desktop_id(p_view.raw)
-                        is_pinned = self._is_view_pinned_raw(p_pinned.raw, p_view.raw)
-                        is_app_pinned = self._is_app_id_pinned_raw(p_pinned.raw, base_app_id) if base_app_id else False
-                        title = get_window_title(hwnd)
+            return self.get_window_view_in_session(session, hwnd)
 
-                        return WindowView(
-                            hwnd=hwnd,
-                            title=title,
-                            app_id=raw_app_id,
-                            base_app_id=base_app_id,
-                            desktop_id=desktop_id,
-                            is_pinned=is_pinned,
-                            is_app_pinned=is_app_pinned,
-                        )
+    def is_window_pinned(self, hwnd: int) -> bool:
+        """Check whether an individual window is pinned to all virtual desktops."""
+        _validate_hwnd(hwnd)
+        with self._session_factory() as session:
+            return self.is_window_pinned_in_session(session, hwnd)
+
+    def is_app_pinned(self, hwnd: int) -> bool:
+        """Check whether the application owning the window is pinned across all desktops."""
+        _validate_hwnd(hwnd)
+        with self._session_factory() as session:
+            return self.is_app_pinned_in_session(session, hwnd)
 
     def pin_window(self, hwnd: int) -> None:
         """Pin an individual window to appear on all virtual desktops."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        self._pin_view_raw(p_pinned.raw, p_view.raw)
+            self.pin_window_in_session(session, hwnd)
 
     def unpin_window(self, hwnd: int) -> None:
         """Unpin an individual window from all virtual desktops."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        self._unpin_view_raw(p_pinned.raw, p_view.raw)
+            self.unpin_window_in_session(session, hwnd)
 
     def toggle_pin_window(self, hwnd: int) -> bool:
         """Toggle the pinned state of an individual window inside a single COM session."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        if self._is_view_pinned_raw(p_pinned.raw, p_view.raw):
-                            self._unpin_view_raw(p_pinned.raw, p_view.raw)
-                            return False
-                        self._pin_view_raw(p_pinned.raw, p_view.raw)
-                        return True
+            return self.toggle_pin_window_in_session(session, hwnd)
 
     def pin_app(self, hwnd: int) -> None:
         """Pin an entire application and its active sibling sub-views across all desktops."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        raw_app_id = self._views.get_app_user_model_id(p_view.raw)
-                        base_id = normalize_base_app_id(raw_app_id)
-                        self._apply_app_pin_in_session(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=True)
+            self.pin_app_in_session(session, hwnd)
 
     def unpin_app(self, hwnd: int) -> None:
         """Unpin an entire application and its active sibling sub-views from all desktops."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        raw_app_id = self._views.get_app_user_model_id(p_view.raw)
-                        base_id = normalize_base_app_id(raw_app_id)
-                        self._apply_app_pin_in_session(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=False)
+            self.unpin_app_in_session(session, hwnd)
 
     def toggle_pin_app(self, hwnd: int) -> bool:
         """Toggle the pinned state of an entire application inside a single COM session."""
-        if not user32.IsWindow(hwnd):
-            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
-
+        _validate_hwnd(hwnd)
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
-                        raw_app_id = self._views.get_app_user_model_id(p_view.raw)
-                        base_id = normalize_base_app_id(raw_app_id)
-                        currently_pinned = (
-                            self._is_app_id_pinned_raw(p_pinned.raw, base_id)
-                            if base_id
-                            else self._is_view_pinned_raw(p_pinned.raw, p_view.raw)
-                        )
-                        new_state = not currently_pinned
-                        self._apply_app_pin_in_session(p_pinned.raw, p_avc.raw, p_view.raw, base_id, pin=new_state)
-                        return new_state
+            return self.toggle_pin_app_in_session(session, hwnd)
 
     def sync_pinned_apps(self) -> int:
         """Reconcile newly opened secondary windows of pinned applications."""
-        synced_count = 0
         with self._session_factory() as session:
-            with self._acquire_pinned_apps(session) as p_pinned:
-                with self._views.acquire_collection(session) as p_avc:
-                    for sub_view in self._views.iter_views_by_z_order(p_avc.raw):
-                        if self._is_view_pinned_raw(p_pinned.raw, sub_view.raw):
-                            continue
-                        sub_raw = self._views.get_app_user_model_id(sub_view.raw)
-                        base_id = normalize_base_app_id(sub_raw)
-                        if base_id and self._is_app_id_pinned_raw(p_pinned.raw, base_id):
-                            hr = self._pin_view_raw(p_pinned.raw, sub_view.raw, check=False)
-                            if is_hresult_success(hr):
-                                synced_count += 1
-        return synced_count
+            return self.sync_pinned_apps_in_session(session)

@@ -2,9 +2,9 @@
 # Copyright (c) 2026 Amir Farhadi
 """COM adapter for IApplicationViewCollection and IApplicationView inspection.
 
-Centralizes view lookup, z-order enumeration, AUMID extraction, and virtual
-desktop ID queries so pinning, desktop moves, and future modules (such as
-Snap Groups or taskbar diagnostics) share one verified ABI implementation.
+Centralizes view lookup, z-order enumeration, HWND resolution, AUMID extraction,
+and virtual desktop ID queries so pinning, desktop moves, and future modules
+(such as Snap Groups or taskbar diagnostics) share one verified ABI implementation.
 """
 
 import ctypes
@@ -121,6 +121,21 @@ class ComViewService:
                 check_count=False,
             ):
                 yield view_ptr
+
+    def get_thumbnail_window(self, p_view: c_void_p) -> Optional[int]:
+        """Query the top-level HWND associated with an IApplicationView (slot 9)."""
+        hwnd = wintypes.HWND()
+        hr = call_vtable(
+            p_view,
+            self._view_slots.get_thumbnail_window,
+            HRESULT,
+            [ctypes.POINTER(wintypes.HWND)],
+            byref(hwnd),
+        )
+        if not is_hresult_success(hr):
+            raise_if_shell_unavailable(hr, "IApplicationView::GetThumbnailWindow")
+            return None
+        return int(hwnd.value) if hwnd.value else None
 
     def get_app_user_model_id(self, p_view: c_void_p) -> Optional[str]:
         """Extract the raw Application User Model ID (AUMID) from an IApplicationView."""
