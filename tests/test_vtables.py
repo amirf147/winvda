@@ -7,6 +7,8 @@ import uuid
 import pytest
 
 from winvda._vtables import (
+    ADJACENT_DESKTOP_LEFT,
+    ADJACENT_DESKTOP_RIGHT,
     ALL_CONFIGS,
     APP_VIEW_COLLECTION_SLOTS,
     APP_VIEW_SLOTS,
@@ -94,6 +96,8 @@ def test_win11_22000_accounts_for_get_all_current_desktops_at_slot_7():
 
 
 def test_view_and_pinned_slot_tables():
+    assert ADJACENT_DESKTOP_LEFT == 3
+    assert ADJACENT_DESKTOP_RIGHT == 4
     assert APP_VIEW_COLLECTION_SLOTS.get_views_by_z_order == 4
     assert APP_VIEW_COLLECTION_SLOTS.get_view_for_hwnd == 6
     assert APP_VIEW_SLOTS.get_thumbnail_window == 9
@@ -105,6 +109,23 @@ def test_view_and_pinned_slot_tables():
     assert PINNED_APPS_SLOTS.is_view_pinned == 6
     assert PINNED_APPS_SLOTS.pin_view == 7
     assert PINNED_APPS_SLOTS.unpin_view == 8
+
+
+def test_extended_manager_slot_matrix():
+    expected = [
+        (CONFIG_14393, (5, 8, None, None, False)),
+        (CONFIG_19041, (5, 8, None, None, False)),
+        (CONFIG_22000, (5, 9, None, 12, True)),
+        (CONFIG_22621, (5, 8, None, 11, False)),
+        (CONFIG_22631, (5, 8, None, 11, False)),
+        (CONFIG_26100, (5, 8, 10, 12, False)),
+    ]
+    for cfg, (can_move, adjacent, switch_fg, move_desktop, move_takes_hwnd) in expected:
+        assert cfg.slot_can_view_move_desktops == can_move
+        assert cfg.slot_get_adjacent_desktop == adjacent
+        assert cfg.slot_switch_desktop_and_move_foreground_view == switch_fg
+        assert cfg.slot_move_desktop == move_desktop
+        assert cfg.move_desktop_takes_hwnd is move_takes_hwnd
 
 
 @pytest.mark.parametrize(

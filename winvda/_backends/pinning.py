@@ -3,10 +3,11 @@
 """COM adapter for IVirtualDesktopPinnedApps and multi-window Task View parity."""
 
 import ctypes
+from contextlib import ExitStack
 from ctypes import byref, c_void_p, wintypes
-from typing import Callable, Optional
+from typing import Callable, Iterable, List, Optional, Set
 
-from winvda._backends.views import ComViewService, normalize_base_app_id
+from winvda._backends.views import ComViewService, normalize_base_app_id, normalize_hwnd_batch
 from winvda._com import ComPtr, ComSession
 from winvda._vtables import (
     PINNED_APPS_SLOTS,
@@ -267,6 +268,126 @@ class ComPinningBackend:
                             synced_count += 1
         return synced_count
 
+    def get_windows_in_session(self, session: ComSession) -> List[WindowView]:
+        """Enumerate all managed shell windows in z-order inside an active ComSession."""
+        windows: List[WindowView] = []
+        seen_hwnds: Set[int] = set()
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                for view_ptr in self._views.iter_views_by_z_order(p_avc.raw):
+                    hwnd = self._views.get_thumbnail_window(view_ptr.raw)
+                    if not hwnd or hwnd in seen_hwnds or not user32.IsWindow(hwnd):
+                        continue
+                    seen_hwnds.add(hwnd)
+                    windows.append(self.build_window_view(p_pinned.raw, view_ptr.raw, hwnd))
+        return windows
+
+    def get_pinned_windows_in_session(self, session: ComSession) -> List[WindowView]:
+        """Enumerate all pinned shell windows (view-pinned or app-pinned) inside an active ComSession."""
+        pinned: List[WindowView] = []
+        seen_hwnds: Set[int] = set()
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                for view_ptr in self._views.iter_views_by_z_order(p_avc.raw):
+                    is_pinned = self._is_view_pinned_raw(p_pinned.raw, view_ptr.raw)
+                    raw_app_id = self._views.get_app_user_model_id(view_ptr.raw)
+                    base_app_id = normalize_base_app_id(raw_app_id)
+                    is_app_pinned = self._is_app_id_pinned_raw(p_pinned.raw, base_app_id) if base_app_id else is_pinned
+                    if not (is_pinned or is_app_pinned):
+                        continue
+                    hwnd = self._views.get_thumbnail_window(view_ptr.raw)
+                    if not hwnd or hwnd in seen_hwnds or not user32.IsWindow(hwnd):
+                        continue
+                    seen_hwnds.add(hwnd)
+                    desktop_id = self._views.get_virtual_desktop_id(view_ptr.raw)
+                    title = get_window_title(hwnd)
+                    pinned.append(
+                        WindowView(
+                            hwnd=hwnd,
+                            title=title,
+                            app_id=raw_app_id,
+                            base_app_id=base_app_id,
+                            desktop_id=desktop_id,
+                            is_pinned=is_pinned,
+                            is_app_pinned=is_app_pinned,
+                        )
+                    )
+        return pinned
+
+    def _batch_pin_windows_in_session(
+        self,
+        session: ComSession,
+        hwnds: List[int],
+        *,
+        pin: bool,
+        ignore_missing: bool = False,
+    ) -> int:
+        with self.acquire_pinned_apps(session) as p_pinned:
+            with self._views.acquire_collection(session) as p_avc:
+                with ExitStack() as stack:
+                    views_to_act: List[ComPtr] = []
+                    for hwnd in hwnds:
+                        if not user32.IsWindow(hwnd):
+                            if ignore_missing:
+                                continue
+                            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+                        try:
+                            p_view = stack.enter_context(self._views.get_view_for_hwnd(p_avc.raw, hwnd))
+                        except WindowNotFoundError:
+                            if ignore_missing:
+                                continue
+                            raise
+                        views_to_act.append(p_view)
+
+                    for p_view in views_to_act:
+                        if pin:
+                            self._pin_view_raw(p_pinned.raw, p_view.raw)
+                        else:
+                            self._unpin_view_raw(p_pinned.raw, p_view.raw)
+                    return len(views_to_act)
+
+    def _prepare_hwnd_batch(
+        self,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> List[int]:
+        normalized = normalize_hwnd_batch(hwnds, root_owner=root_owner)
+        if ignore_missing:
+            return [h for h in normalized if user32.IsWindow(h)]
+        for h in normalized:
+            _validate_hwnd(h)
+        return normalized
+
+    def pin_windows_in_session(
+        self,
+        session: ComSession,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Pin multiple windows atomically inside an active ComSession."""
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        return self._batch_pin_windows_in_session(session, normalized, pin=True, ignore_missing=ignore_missing)
+
+    def unpin_windows_in_session(
+        self,
+        session: ComSession,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Unpin multiple windows atomically inside an active ComSession."""
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        return self._batch_pin_windows_in_session(session, normalized, pin=False, ignore_missing=ignore_missing)
+
     def get_window_view(self, hwnd: int) -> WindowView:
         """Retrieve the WindowView snapshot for a specific top-level window handle."""
         _validate_hwnd(hwnd)
@@ -325,3 +446,41 @@ class ComPinningBackend:
         """Reconcile newly opened secondary windows of pinned applications."""
         with self._session_factory() as session:
             return self.sync_pinned_apps_in_session(session)
+
+    def get_windows(self) -> List[WindowView]:
+        """Enumerate all managed shell windows in z-order inside a single COM session."""
+        with self._session_factory() as session:
+            return self.get_windows_in_session(session)
+
+    def get_pinned_windows(self) -> List[WindowView]:
+        """Enumerate all pinned shell windows inside a single COM session."""
+        with self._session_factory() as session:
+            return self.get_pinned_windows_in_session(session)
+
+    def pin_windows(
+        self,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Pin multiple windows atomically inside a single COM session."""
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        with self._session_factory() as session:
+            return self._batch_pin_windows_in_session(session, normalized, pin=True, ignore_missing=ignore_missing)
+
+    def unpin_windows(
+        self,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Unpin multiple windows atomically inside a single COM session."""
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        with self._session_factory() as session:
+            return self._batch_pin_windows_in_session(session, normalized, pin=False, ignore_missing=ignore_missing)

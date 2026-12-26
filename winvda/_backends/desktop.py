@@ -8,14 +8,18 @@ and zero COM pointer caching) and single-session atomic desktop operations.
 
 import ctypes
 import threading
+from contextlib import ExitStack
 from ctypes import byref, c_void_p, wintypes
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 from uuid import UUID
 
-from winvda._backends.protocols import DesktopTarget
-from winvda._backends.views import ComViewService
+from winvda._backends.pinning import ComPinningBackend
+from winvda._backends.protocols import AdjacentDirection, DesktopTarget
+from winvda._backends.views import ComViewService, normalize_hwnd_batch
 from winvda._com import ComPtr, ComSession, HString, iter_object_array
 from winvda._vtables import (
+    ADJACENT_DESKTOP_LEFT,
+    ADJACENT_DESKTOP_RIGHT,
     BuildVtableConfig,
     CLSID_VirtualDesktopManagerInternal,
     get_windows_build_and_ubr,
@@ -27,9 +31,11 @@ from winvda._win32 import (
     GUID,
     HRESULT,
     MISSING_ELEMENT_HRESULTS,
+    TYPE_E_OUTOFBOUNDS,
     call_vtable,
     check_hresult,
     delete_hstring,
+    get_foreground_window,
     guid_to_py_uuid,
     is_hresult_success,
     py_uuid_to_guid,
@@ -44,13 +50,36 @@ from winvda.errors import (
     VdaComError,
     WindowNotFoundError,
 )
-from winvda.types import VirtualDesktop
+from winvda.types import VirtualDesktop, WindowView
+
+_NO_ADJACENT_DESKTOP_HRESULTS = MISSING_ELEMENT_HRESULTS | {TYPE_E_OUTOFBOUNDS}
 
 
 def _validate_target_type(target: DesktopTarget) -> None:
     """Reject unsupported target types (including bool) before opening a COM session."""
     if isinstance(target, bool) or not isinstance(target, (VirtualDesktop, UUID, int, str)):
         raise TypeError(f"Invalid target desktop specification: {type(target)}")
+
+
+def _normalize_adjacent_direction(direction: str) -> Tuple[AdjacentDirection, int]:
+    """Validate and map 'left'/'right' to IVirtualDesktopManagerInternal direction codes."""
+    if not isinstance(direction, str):
+        raise TypeError(f"Invalid adjacent desktop direction type: {type(direction)}")
+    key = direction.strip().lower()
+    if key == "left":
+        return ("left", ADJACENT_DESKTOP_LEFT)
+    if key == "right":
+        return ("right", ADJACENT_DESKTOP_RIGHT)
+    raise ValueError("Invalid adjacent desktop direction: expected 'left' or 'right'")
+
+
+def _validate_desktop_index(index: int) -> int:
+    """Validate a 1-based desktop target index before opening a COM session."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise TypeError(f"Invalid desktop index type: {type(index)}")
+    if index < 1:
+        raise ValueError(f"Target desktop index must be >= 1, got {index}")
+    return index
 
 
 def _try_extract_direct_uuid(target: DesktopTarget) -> Optional[UUID]:
@@ -112,10 +141,15 @@ class ComDesktopBackend:
         session_factory: Callable[[], ComSession] = ComSession,
         version_provider: Callable[[], Tuple[int, int]] = get_windows_build_and_ubr,
         view_service: Optional[ComViewService] = None,
+        pinning_backend: Optional[ComPinningBackend] = None,
     ) -> None:
         self._session_factory = session_factory
         self._version_provider = version_provider
         self._views = view_service or ComViewService()
+        self._pinning = pinning_backend or ComPinningBackend(
+            session_factory=session_factory,
+            view_service=self._views,
+        )
         self._schema_lock = threading.Lock()
         # Caches only pure Python BuildVtableConfig metadata; never caches COM pointers.
         self._resolved_config: Optional[BuildVtableConfig] = None
@@ -307,6 +341,78 @@ class ComDesktopBackend:
         )
         check_hresult(hr_move, "IVirtualDesktopManagerInternal::MoveViewToDesktop")
 
+    def _get_current_desktop_ptr(
+        self,
+        p_vdm: c_void_p,
+        config: BuildVtableConfig,
+    ) -> ComPtr:
+        p_cur = c_void_p()
+        if config.get_current_takes_hwnd:
+            hr_cur = call_vtable(
+                p_vdm,
+                config.slot_get_current_desktop,
+                HRESULT,
+                [wintypes.HWND, ctypes.POINTER(c_void_p)],
+                0,
+                byref(p_cur),
+            )
+        else:
+            hr_cur = call_vtable(
+                p_vdm,
+                config.slot_get_current_desktop,
+                HRESULT,
+                [ctypes.POINTER(c_void_p)],
+                byref(p_cur),
+            )
+        check_hresult(hr_cur, "IVirtualDesktopManagerInternal::GetCurrentDesktop")
+        if not p_cur:
+            raise VdaComError(
+                E_POINTER,
+                "GetCurrentDesktop returned null IVirtualDesktop pointer",
+                "IVirtualDesktopManagerInternal::GetCurrentDesktop",
+            )
+        return ComPtr(p_cur)
+
+    def _switch_desktop_raw(
+        self,
+        p_vdm: c_void_p,
+        config: BuildVtableConfig,
+        p_vd: c_void_p,
+    ) -> None:
+        if config.switch_desktop_takes_hwnd:
+            hr_switch = call_vtable(
+                p_vdm,
+                config.slot_switch_desktop,
+                HRESULT,
+                [wintypes.HWND, c_void_p],
+                0,
+                p_vd,
+            )
+        else:
+            hr_switch = call_vtable(
+                p_vdm,
+                config.slot_switch_desktop,
+                HRESULT,
+                [c_void_p],
+                p_vd,
+            )
+        check_hresult(hr_switch, "IVirtualDesktopManagerInternal::SwitchDesktop")
+
+    def _prepare_hwnd_batch(
+        self,
+        hwnds: Iterable[int],
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> List[int]:
+        normalized = normalize_hwnd_batch(hwnds, root_owner=root_owner)
+        if ignore_missing:
+            return [h for h in normalized if user32.IsWindow(h)]
+        for h in normalized:
+            if not user32.IsWindow(h):
+                raise WindowNotFoundError(f"Invalid or destroyed window handle: {h:#x}")
+        return normalized
+
     def resolve_desktop_id_in_session(
         self,
         session: ComSession,
@@ -333,33 +439,7 @@ class ComDesktopBackend:
         """Retrieve the currently active virtual desktop inside an active ComSession."""
         p_vdm, config = self.acquire_manager(session)
         with p_vdm:
-            p_cur = c_void_p()
-            if config.get_current_takes_hwnd:
-                hr_cur = call_vtable(
-                    p_vdm.raw,
-                    config.slot_get_current_desktop,
-                    HRESULT,
-                    [wintypes.HWND, ctypes.POINTER(c_void_p)],
-                    0,
-                    byref(p_cur),
-                )
-            else:
-                hr_cur = call_vtable(
-                    p_vdm.raw,
-                    config.slot_get_current_desktop,
-                    HRESULT,
-                    [ctypes.POINTER(c_void_p)],
-                    byref(p_cur),
-                )
-            check_hresult(hr_cur, "IVirtualDesktopManagerInternal::GetCurrentDesktop")
-            if not p_cur:
-                raise VdaComError(
-                    E_POINTER,
-                    "GetCurrentDesktop returned null IVirtualDesktop pointer",
-                    "IVirtualDesktopManagerInternal::GetCurrentDesktop",
-                )
-
-            with ComPtr(p_cur) as cur_ptr:
+            with self._get_current_desktop_ptr(p_vdm.raw, config) as cur_ptr:
                 cur_id = self._read_desktop_id(cur_ptr.raw, config)
 
             all_desktops = self._get_desktops_with_manager(p_vdm.raw, config)
@@ -379,24 +459,7 @@ class ComDesktopBackend:
                 lambda: self._get_desktops_with_manager(p_vdm.raw, config),
             )
             with self._find_desktop(p_vdm.raw, config, target_id) as target_vd:
-                if config.switch_desktop_takes_hwnd:
-                    hr_switch = call_vtable(
-                        p_vdm.raw,
-                        config.slot_switch_desktop,
-                        HRESULT,
-                        [wintypes.HWND, c_void_p],
-                        0,
-                        target_vd.raw,
-                    )
-                else:
-                    hr_switch = call_vtable(
-                        p_vdm.raw,
-                        config.slot_switch_desktop,
-                        HRESULT,
-                        [c_void_p],
-                        target_vd.raw,
-                    )
-                check_hresult(hr_switch, "IVirtualDesktopManagerInternal::SwitchDesktop")
+                self._switch_desktop_raw(p_vdm.raw, config, target_vd.raw)
 
     def create_desktop_in_session(
         self,
@@ -539,6 +602,237 @@ class ComDesktopBackend:
                     with self._find_desktop(p_vdm.raw, config, target_id, "FindDesktop") as p_vd:
                         self._move_view_to_desktop_raw(p_vdm.raw, config, p_view.raw, p_vd.raw)
 
+    def switch_adjacent_desktop_in_session(
+        self,
+        session: ComSession,
+        direction: AdjacentDirection,
+        *,
+        wrap: bool = False,
+    ) -> VirtualDesktop:
+        """Switch to the adjacent desktop ('left' or 'right') inside an active ComSession."""
+        norm_dir, u_direction = _normalize_adjacent_direction(direction)
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            with self._get_current_desktop_ptr(p_vdm.raw, config) as cur_ptr:
+                p_adj = c_void_p()
+                hr = call_vtable(
+                    p_vdm.raw,
+                    config.slot_get_adjacent_desktop,
+                    HRESULT,
+                    [c_void_p, wintypes.UINT, ctypes.POINTER(c_void_p)],
+                    cur_ptr.raw,
+                    u_direction,
+                    byref(p_adj),
+                )
+
+            if is_hresult_success(hr) and p_adj:
+                with ComPtr(p_adj) as adj_ptr:
+                    adj_id = self._read_desktop_id(adj_ptr.raw, config)
+                    self._switch_desktop_raw(p_vdm.raw, config, adj_ptr.raw)
+                desktops = self._get_desktops_with_manager(p_vdm.raw, config)
+                for desktop in desktops:
+                    if desktop.id == adj_id:
+                        return desktop
+                return VirtualDesktop(id=adj_id, number=1, name="Desktop 1")
+
+            if p_adj:
+                safe_release(p_adj)
+            if not is_hresult_success(hr):
+                raise_if_shell_unavailable(hr, "IVirtualDesktopManagerInternal::GetAdjacentDesktop")
+
+            is_boundary = (is_hresult_success(hr) and not p_adj) or ((hr & 0xFFFFFFFF) in _NO_ADJACENT_DESKTOP_HRESULTS)
+            if not is_boundary:
+                check_hresult(hr, "IVirtualDesktopManagerInternal::GetAdjacentDesktop")
+
+            if not wrap:
+                raise DesktopNotFoundError(f"No adjacent virtual desktop exists to the {norm_dir}")
+
+            desktops = self._get_desktops_with_manager(p_vdm.raw, config)
+            if not desktops:
+                raise DesktopNotFoundError(f"No adjacent virtual desktop exists to the {norm_dir}")
+            wrap_target = desktops[-1] if norm_dir == "left" else desktops[0]
+            with self._find_desktop(p_vdm.raw, config, wrap_target.id, "FindDesktop") as p_vd:
+                self._switch_desktop_raw(p_vdm.raw, config, p_vd.raw)
+            return wrap_target
+
+    def move_desktop_in_session(
+        self,
+        session: ComSession,
+        target: DesktopTarget,
+        index: int,
+    ) -> None:
+        """Reorder a virtual desktop to a 1-based position inside an active ComSession."""
+        _validate_target_type(target)
+        _validate_desktop_index(index)
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            if config.slot_move_desktop is None:
+                raise UnsupportedBuildError("Desktop reordering is not supported on this Windows build")
+
+            desktops = self._get_desktops_with_manager(p_vdm.raw, config)
+            if index > len(desktops):
+                raise ValueError(f"Target desktop index {index} out of range (1 to {len(desktops)})")
+
+            target_id = resolve_desktop_uuid(target, lambda: desktops)
+            zero_based = index - 1
+            with self._find_desktop(p_vdm.raw, config, target_id, "FindDesktop") as p_vd:
+                if config.move_desktop_takes_hwnd:
+                    hr = call_vtable(
+                        p_vdm.raw,
+                        config.slot_move_desktop,
+                        HRESULT,
+                        [c_void_p, wintypes.HWND, ctypes.c_int],
+                        p_vd.raw,
+                        0,
+                        zero_based,
+                    )
+                else:
+                    hr = call_vtable(
+                        p_vdm.raw,
+                        config.slot_move_desktop,
+                        HRESULT,
+                        [c_void_p, ctypes.c_int],
+                        p_vd.raw,
+                        zero_based,
+                    )
+                check_hresult(hr, "IVirtualDesktopManagerInternal::MoveDesktop")
+
+    def can_move_window_in_session(self, session: ComSession, hwnd: int) -> bool:
+        """Query whether a window can be moved across virtual desktops inside an active ComSession."""
+        if not user32.IsWindow(hwnd):
+            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    can_move = wintypes.BOOL()
+                    hr = call_vtable(
+                        p_vdm.raw,
+                        config.slot_can_view_move_desktops,
+                        HRESULT,
+                        [c_void_p, ctypes.POINTER(wintypes.BOOL)],
+                        p_view.raw,
+                        byref(can_move),
+                    )
+                    check_hresult(hr, "IVirtualDesktopManagerInternal::CanViewMoveDesktops")
+                    return bool(can_move.value)
+
+    def switch_and_move_window_in_session(
+        self,
+        session: ComSession,
+        hwnd: int,
+        target: DesktopTarget,
+    ) -> None:
+        """Move a window to a target desktop and switch to it inside an active ComSession."""
+        if not user32.IsWindow(hwnd):
+            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+        _validate_target_type(target)
+
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            target_id = resolve_desktop_uuid(
+                target,
+                lambda: self._get_desktops_with_manager(p_vdm.raw, config),
+            )
+            with self._views.acquire_collection(session) as p_avc:
+                with self._views.get_view_for_hwnd(p_avc.raw, hwnd) as p_view:
+                    with self._find_desktop(p_vdm.raw, config, target_id, "FindDesktop") as p_vd:
+                        fg_hwnd = get_foreground_window()
+                        if (
+                            config.slot_switch_desktop_and_move_foreground_view is not None
+                            and fg_hwnd != 0
+                            and fg_hwnd == hwnd
+                        ):
+                            hr = call_vtable(
+                                p_vdm.raw,
+                                config.slot_switch_desktop_and_move_foreground_view,
+                                HRESULT,
+                                [c_void_p],
+                                p_vd.raw,
+                            )
+                            check_hresult(hr, "IVirtualDesktopManagerInternal::SwitchDesktopAndMoveForegroundView")
+                        else:
+                            self._move_view_to_desktop_raw(p_vdm.raw, config, p_view.raw, p_vd.raw)
+                            self._switch_desktop_raw(p_vdm.raw, config, p_vd.raw)
+
+    def _move_windows_batch_in_session(
+        self,
+        session: ComSession,
+        hwnds: List[int],
+        target: DesktopTarget,
+        *,
+        ignore_missing: bool = False,
+    ) -> int:
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            target_id = resolve_desktop_uuid(
+                target,
+                lambda: self._get_desktops_with_manager(p_vdm.raw, config),
+            )
+            with self._find_desktop(p_vdm.raw, config, target_id, "FindDesktop") as p_vd:
+                with self._views.acquire_collection(session) as p_avc:
+                    with ExitStack() as stack:
+                        views_to_move: List[ComPtr] = []
+                        for hwnd in hwnds:
+                            if not user32.IsWindow(hwnd):
+                                if ignore_missing:
+                                    continue
+                                raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+                            try:
+                                p_view = stack.enter_context(self._views.get_view_for_hwnd(p_avc.raw, hwnd))
+                            except WindowNotFoundError:
+                                if ignore_missing:
+                                    continue
+                                raise
+                            views_to_move.append(p_view)
+
+                        for p_view in views_to_move:
+                            self._move_view_to_desktop_raw(p_vdm.raw, config, p_view.raw, p_vd.raw)
+                        return len(views_to_move)
+
+    def move_windows_to_desktop_in_session(
+        self,
+        session: ComSession,
+        hwnds: Iterable[int],
+        target: DesktopTarget,
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Move multiple windows to a target desktop atomically inside an active ComSession."""
+        _validate_target_type(target)
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        return self._move_windows_batch_in_session(session, normalized, target, ignore_missing=ignore_missing)
+
+    def get_desktop_windows_in_session(
+        self,
+        session: ComSession,
+        target: DesktopTarget,
+        *,
+        include_pinned: bool = False,
+    ) -> List[WindowView]:
+        """Enumerate shell windows residing on a target desktop inside an active ComSession."""
+        _validate_target_type(target)
+        direct = _try_extract_direct_uuid(target)
+        p_vdm, config = self.acquire_manager(session)
+        with p_vdm:
+            if direct is not None:
+                with self._find_desktop(p_vdm.raw, config, direct, "FindDesktop"):
+                    pass
+                target_id = direct
+            else:
+                target_id = resolve_desktop_uuid(
+                    target,
+                    lambda: self._get_desktops_with_manager(p_vdm.raw, config),
+                )
+
+        windows = self._pinning.get_windows_in_session(session)
+        if include_pinned:
+            return [w for w in windows if w.desktop_id == target_id or w.is_pinned or w.is_app_pinned]
+        return [w for w in windows if w.desktop_id == target_id and not (w.is_pinned or w.is_app_pinned)]
+
     def get_desktops(self) -> List[VirtualDesktop]:
         """Enumerate all existing virtual desktops as immutable value objects."""
         with self._session_factory() as session:
@@ -583,3 +877,63 @@ class ComDesktopBackend:
         _validate_target_type(target)
         with self._session_factory() as session:
             self.move_window_to_desktop_in_session(session, hwnd, target)
+
+    def switch_adjacent_desktop(
+        self,
+        direction: AdjacentDirection,
+        *,
+        wrap: bool = False,
+    ) -> VirtualDesktop:
+        """Switch to the adjacent virtual desktop ('left' or 'right') in a single COM session."""
+        norm_dir, _ = _normalize_adjacent_direction(direction)
+        with self._session_factory() as session:
+            return self.switch_adjacent_desktop_in_session(session, norm_dir, wrap=wrap)
+
+    def move_desktop(self, target: DesktopTarget, index: int) -> None:
+        """Reorder a virtual desktop to a 1-based position in a single COM session."""
+        _validate_target_type(target)
+        _validate_desktop_index(index)
+        with self._session_factory() as session:
+            self.move_desktop_in_session(session, target, index)
+
+    def can_move_window(self, hwnd: int) -> bool:
+        """Query whether a window can be moved across virtual desktops."""
+        if not user32.IsWindow(hwnd):
+            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+        with self._session_factory() as session:
+            return self.can_move_window_in_session(session, hwnd)
+
+    def switch_and_move_window(self, hwnd: int, target: DesktopTarget) -> None:
+        """Move a window to a target virtual desktop and switch to it in a single COM session."""
+        if not user32.IsWindow(hwnd):
+            raise WindowNotFoundError(f"Invalid or destroyed window handle: {hwnd:#x}")
+        _validate_target_type(target)
+        with self._session_factory() as session:
+            self.switch_and_move_window_in_session(session, hwnd, target)
+
+    def move_windows_to_desktop(
+        self,
+        hwnds: Iterable[int],
+        target: DesktopTarget,
+        *,
+        ignore_missing: bool = False,
+        root_owner: bool = False,
+    ) -> int:
+        """Move multiple windows to a target virtual desktop atomically in a single COM session."""
+        _validate_target_type(target)
+        normalized = self._prepare_hwnd_batch(hwnds, ignore_missing=ignore_missing, root_owner=root_owner)
+        if not normalized:
+            return 0
+        with self._session_factory() as session:
+            return self._move_windows_batch_in_session(session, normalized, target, ignore_missing=ignore_missing)
+
+    def get_desktop_windows(
+        self,
+        target: DesktopTarget,
+        *,
+        include_pinned: bool = False,
+    ) -> List[WindowView]:
+        """Enumerate shell windows residing on a target virtual desktop in a single COM session."""
+        _validate_target_type(target)
+        with self._session_factory() as session:
+            return self.get_desktop_windows_in_session(session, target, include_pinned=include_pinned)

@@ -19,6 +19,10 @@ IID_IVirtualDesktopPinnedApps = py_uuid_to_guid(uuid.UUID("{4CE81583-1E4C-4632-A
 CLSID_VirtualDesktopPinnedApps = py_uuid_to_guid(uuid.UUID("{B5A399E7-1C87-46B8-88E9-FC5747B171BD}"))
 CLSID_VirtualDesktopManagerInternal = py_uuid_to_guid(uuid.UUID("{C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B}"))
 
+# IVirtualDesktopManagerInternal::GetAdjacentDesktop direction constants
+ADJACENT_DESKTOP_LEFT = 3
+ADJACENT_DESKTOP_RIGHT = 4
+
 
 @dataclass(frozen=True)
 class ApplicationViewCollectionSlots:
@@ -92,6 +96,13 @@ class BuildVtableConfig:
     windows_version: int = 11
     get_count_takes_hwnd: bool = False
 
+    # Additional IVirtualDesktopManagerInternal slots
+    slot_can_view_move_desktops: int = 5
+    slot_get_adjacent_desktop: int = 8
+    slot_switch_desktop_and_move_foreground_view: Optional[int] = None
+    slot_move_desktop: Optional[int] = None
+    move_desktop_takes_hwnd: bool = False
+
     def matches(self, build: int, ubr: int = 0) -> bool:
         """Return True if (build, ubr) falls within this schema's build/UBR range.
 
@@ -144,6 +155,11 @@ CONFIG_26100 = BuildVtableConfig(
     slot_vd_get_id=4,
     slot_vd_get_name=5,
     ubr_min=3085,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=8,
+    slot_switch_desktop_and_move_foreground_view=10,
+    slot_move_desktop=12,
+    move_desktop_takes_hwnd=False,
 )
 
 CONFIG_22631 = BuildVtableConfig(
@@ -168,6 +184,11 @@ CONFIG_22631 = BuildVtableConfig(
     slot_vd_get_id=4,
     slot_vd_get_name=5,
     ubr_max=3084,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=8,
+    slot_switch_desktop_and_move_foreground_view=None,
+    slot_move_desktop=11,
+    move_desktop_takes_hwnd=False,
 )
 
 CONFIG_22621 = BuildVtableConfig(
@@ -192,6 +213,11 @@ CONFIG_22621 = BuildVtableConfig(
     slot_vd_get_id=4,
     slot_vd_get_name=5,
     ubr_min=2215,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=8,
+    slot_switch_desktop_and_move_foreground_view=None,
+    slot_move_desktop=11,
+    move_desktop_takes_hwnd=False,
 )
 
 CONFIG_22000 = BuildVtableConfig(
@@ -218,6 +244,11 @@ CONFIG_22000 = BuildVtableConfig(
     slot_vd_get_name=6,
     ubr_max=2214,
     get_count_takes_hwnd=True,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=9,
+    slot_switch_desktop_and_move_foreground_view=None,
+    slot_move_desktop=12,
+    move_desktop_takes_hwnd=True,
 )
 
 CONFIG_19041 = BuildVtableConfig(
@@ -242,6 +273,11 @@ CONFIG_19041 = BuildVtableConfig(
     slot_vd_get_id=4,
     slot_vd_get_name=5,
     windows_version=10,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=8,
+    slot_switch_desktop_and_move_foreground_view=None,
+    slot_move_desktop=None,
+    move_desktop_takes_hwnd=False,
 )
 
 CONFIG_14393 = BuildVtableConfig(
@@ -266,6 +302,11 @@ CONFIG_14393 = BuildVtableConfig(
     slot_vd_get_id=4,
     slot_vd_get_name=None,
     windows_version=10,
+    slot_can_view_move_desktops=5,
+    slot_get_adjacent_desktop=8,
+    slot_switch_desktop_and_move_foreground_view=None,
+    slot_move_desktop=None,
+    move_desktop_takes_hwnd=False,
 )
 
 ALL_CONFIGS: List[BuildVtableConfig] = [

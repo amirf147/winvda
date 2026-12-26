@@ -9,7 +9,7 @@ and virtual desktop ID queries so pinning, desktop moves, and future modules
 
 import ctypes
 from ctypes import byref, c_void_p, wintypes
-from typing import Generator, Optional
+from typing import Generator, Iterable, List, Optional
 from uuid import UUID
 
 from winvda._com import ComPtr, ComSession, iter_object_array
@@ -28,6 +28,7 @@ from winvda._win32 import (
     MISSING_ELEMENT_HRESULTS,
     call_vtable,
     check_hresult,
+    get_root_owner_window,
     guid_to_py_uuid,
     is_hresult_success,
     ole32,
@@ -46,6 +47,24 @@ def normalize_base_app_id(app_id: Optional[str]) -> Optional[str]:
     if "~Wh~" in app_id:
         return app_id.split("~Wh~")[0]
     return app_id
+
+
+def normalize_hwnd_batch(hwnds: Iterable[int], *, root_owner: bool = False) -> List[int]:
+    """Validate, optionally GA_ROOTOWNER-normalize, and deduplicate HWNDs preserving order."""
+    seen: set[int] = set()
+    normalized: List[int] = []
+    for raw in hwnds:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TypeError(f"Expected integer HWND, got {type(raw)}")
+        hwnd = raw
+        if root_owner and hwnd:
+            root = get_root_owner_window(hwnd)
+            if root:
+                hwnd = root
+        if hwnd not in seen:
+            seen.add(hwnd)
+            normalized.append(hwnd)
+    return normalized
 
 
 class ComViewService:

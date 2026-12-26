@@ -153,3 +153,76 @@ def test_hstring_lifecycle():
     hstr = create_hstring("test_string")
     assert hstr is not None
     delete_hstring(hstr)
+
+
+def test_live_window_enumeration_and_filtering():
+    all_windows = winvda.get_windows()
+    pinned_windows = winvda.get_pinned_windows()
+    current = winvda.get_current_desktop()
+
+    all_hwnds = [w.hwnd for w in all_windows]
+    assert len(all_hwnds) == len(set(all_hwnds))
+    for w in pinned_windows:
+        assert w.is_pinned or w.is_app_pinned
+
+    cur_only = winvda.get_desktop_windows(current.id, include_pinned=False)
+    cur_with_pinned = winvda.get_desktop_windows(current.id, include_pinned=True)
+    assert all(not (w.is_pinned or w.is_app_pinned) and w.desktop_id == current.id for w in cur_only)
+    assert len(cur_with_pinned) >= len(cur_only)
+
+    with pytest.raises(winvda.DesktopNotFoundError):
+        winvda.get_desktop_windows(uuid4())
+
+
+def test_live_root_owner_can_move_and_batch_validation():
+    fg_raw = winvda.get_foreground_window()
+    fg_root = winvda.get_foreground_window(root_owner=True)
+    assert isinstance(fg_root, int)
+    if fg_raw:
+        assert isinstance(winvda.get_root_owner_window(fg_raw), int)
+        try:
+            assert isinstance(winvda.can_move_window(fg_raw), bool)
+        except winvda.WindowNotFoundError:
+            pass
+
+    desktop_hwnd = int(ctypes.windll.user32.GetDesktopWindow())
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.can_move_window(0xDEADBEEF)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.can_move_window(desktop_hwnd)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.switch_and_move_window(0xDEADBEEF, 1)
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.switch_and_move_window(desktop_hwnd, 1)
+
+    assert winvda.pin_windows([]) == 0
+    assert winvda.unpin_windows([]) == 0
+    assert winvda.move_windows_to_desktop([], 1) == 0
+    with pytest.raises(winvda.WindowNotFoundError):
+        winvda.pin_windows([0xDEADBEEF])
+    assert winvda.pin_windows([0xDEADBEEF], ignore_missing=True) == 0
+    assert winvda.move_windows_to_desktop([0xDEADBEEF], 1, ignore_missing=True) == 0
+
+
+def test_live_move_desktop_roundtrip():
+    initial = winvda.get_desktops()
+    temp = winvda.create_desktop(name="Pytest Move Desktop Temp")
+    try:
+        winvda.move_desktop(temp.id, 1)
+        assert winvda.get_desktops()[0].id == temp.id
+        winvda.move_desktop(temp.id, len(initial) + 1)
+        assert winvda.get_desktops()[-1].id == temp.id
+    finally:
+        winvda.remove_desktop(temp.id)
+    assert len(winvda.get_desktops()) == len(initial)
+
+
+def test_live_switch_adjacent_boundary():
+    desktops = winvda.get_desktops()
+    current = winvda.get_current_desktop()
+    if current.number == 1:
+        with pytest.raises(winvda.DesktopNotFoundError):
+            winvda.switch_adjacent_desktop("left")
+    if current.number == len(desktops):
+        with pytest.raises(winvda.DesktopNotFoundError):
+            winvda.switch_adjacent_desktop("right")

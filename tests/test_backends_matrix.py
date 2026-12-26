@@ -15,6 +15,7 @@ import winvda._backends.desktop as desktop_mod
 import winvda._backends.pinning as pinning_mod
 import winvda._backends.views as views_mod
 import winvda._com as com_mod
+import winvda._win32 as win32_mod
 from winvda._backends import ComDesktopBackend, ComPinningBackend, ComViewService
 from winvda._vtables import (
     CONFIG_14393,
@@ -36,6 +37,7 @@ from winvda._win32 import (
     RPC_S_SERVER_UNAVAILABLE,
     S_OK,
     TYPE_E_ELEMENTNOTFOUND,
+    TYPE_E_OUTOFBOUNDS,
     guid_to_py_uuid,
     py_uuid_to_guid,
 )
@@ -60,10 +62,15 @@ class _GroundTruthSchema:
     v1_desktop_returned_by_manager: bool
     takes_hwnd: bool
     slot_move_view: int
+    slot_can_view_move: int
     slot_get_current: int
     slot_get_desktops: int
+    slot_get_adjacent: int
     slot_switch: int
+    slot_switch_move_fg: Optional[int]
     slot_create: int
+    slot_move_desktop: Optional[int]
+    move_desktop_takes_hwnd: bool
     slot_remove: int
     slot_find: int
     slot_set_name: Optional[int]
@@ -77,10 +84,15 @@ GT_WIN10_V1 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=True,
     takes_hwnd=False,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=7,
+    slot_get_adjacent=8,
     slot_switch=9,
+    slot_switch_move_fg=None,
     slot_create=10,
+    slot_move_desktop=None,
+    move_desktop_takes_hwnd=False,
     slot_remove=11,
     slot_find=12,
     slot_set_name=None,
@@ -94,10 +106,15 @@ GT_WIN10_V2 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=True,  # GetCurrent/Create/Find return IVirtualDesktop* (no GetName)
     takes_hwnd=False,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=7,
+    slot_get_adjacent=8,
     slot_switch=9,
+    slot_switch_move_fg=None,
     slot_create=10,
+    slot_move_desktop=None,
+    move_desktop_takes_hwnd=False,
     slot_remove=11,
     slot_find=12,
     slot_set_name=14,
@@ -111,10 +128,15 @@ GT_WIN11_22000 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=False,
     takes_hwnd=True,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=8,  # Slot 7 is GetAllCurrentDesktops()
+    slot_get_adjacent=9,
     slot_switch=10,
+    slot_switch_move_fg=None,
     slot_create=11,
+    slot_move_desktop=12,
+    move_desktop_takes_hwnd=True,
     slot_remove=13,
     slot_find=14,
     slot_set_name=16,
@@ -128,10 +150,15 @@ GT_WIN11_22621 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=False,
     takes_hwnd=False,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=7,
+    slot_get_adjacent=8,
     slot_switch=9,
+    slot_switch_move_fg=None,
     slot_create=10,
+    slot_move_desktop=11,
+    move_desktop_takes_hwnd=False,
     slot_remove=12,
     slot_find=13,
     slot_set_name=15,
@@ -145,10 +172,15 @@ GT_WIN11_22631 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=False,
     takes_hwnd=False,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=7,
+    slot_get_adjacent=8,
     slot_switch=9,
+    slot_switch_move_fg=None,
     slot_create=10,
+    slot_move_desktop=11,
+    move_desktop_takes_hwnd=False,
     slot_remove=12,
     slot_find=13,
     slot_set_name=15,
@@ -162,10 +194,15 @@ GT_WIN11_26100 = _GroundTruthSchema(
     v1_desktop_returned_by_manager=False,
     takes_hwnd=False,
     slot_move_view=4,
+    slot_can_view_move=5,
     slot_get_current=6,
     slot_get_desktops=7,
+    slot_get_adjacent=8,
     slot_switch=9,
+    slot_switch_move_fg=10,
     slot_create=11,
+    slot_move_desktop=12,
+    move_desktop_takes_hwnd=False,
     slot_remove=13,
     slot_find=14,
     slot_set_name=16,
@@ -216,8 +253,13 @@ class _FakeShellHarness:
     fail_avc_hr: Optional[int] = None
     fail_get_name_hr: Optional[int] = None
     fail_thumbnail_hr: Optional[int] = None
+    fail_adjacent_hr: Optional[int] = None
     return_null_thumbnail: bool = False
+    null_thumbnail_hwnds: Set[int] = field(default_factory=set)
     return_null_for_slot: Optional[int] = None
+    non_movable_hwnds: Set[int] = field(default_factory=set)
+    root_owner_map: Dict[int, int] = field(default_factory=dict)
+    foreground_hwnd: int = 0
 
     _next_handle: int = 0x10000
     alive_ptrs: Dict[int, str] = field(default_factory=dict)
@@ -226,6 +268,7 @@ class _FakeShellHarness:
     alive_cotaskmem: Dict[int, object] = field(default_factory=dict)
     session_count: int = 0
     query_service_iids: List[UUID] = field(default_factory=list)
+    vdm_slots_called: List[int] = field(default_factory=list)
     view_slots_called: List[int] = field(default_factory=list)
     pinned_slots_called: List[int] = field(default_factory=list)
     title_lookups: List[int] = field(default_factory=list)
@@ -332,8 +375,53 @@ class _FakeShellHarness:
         return "IVirtualDesktop_v1" if schema.v1_desktop_returned_by_manager else "IVirtualDesktop_typed"
 
     def _dispatch_vdm(self, schema: _GroundTruthSchema, slot: int, args: tuple) -> int:
+        self.vdm_slots_called.append(slot)
         if self.return_null_for_slot == slot:
             args[-1]._obj.value = None
+            return S_OK
+
+        if slot == schema.slot_can_view_move:
+            p_view, out_bool = args
+            _kv, view = self.ptr_objects[p_view.value]
+            out_bool._obj.value = 0 if view.hwnd in self.non_movable_hwnds else 1
+            return S_OK
+
+        if slot == schema.slot_get_adjacent:
+            p_from, u_dir, out_ptr = args
+            assert u_dir in (3, 4)
+            if self.fail_adjacent_hr is not None:
+                return _signed_hr(self.fail_adjacent_hr)
+            _k, (_s, from_d) = self.ptr_objects[p_from.value]
+            idx = self.desktops.index(from_d)
+            target_idx = idx - 1 if u_dir == 3 else idx + 1
+            if target_idx < 0 or target_idx >= len(self.desktops):
+                out_ptr._obj.value = None
+                return _signed_hr(TYPE_E_OUTOFBOUNDS)
+            adj = self.desktops[target_idx]
+            out_ptr._obj.value = self._alloc_ptr(self._vd_kind_from_manager(schema), (schema, adj))
+            return S_OK
+
+        if schema.slot_switch_move_fg is not None and slot == schema.slot_switch_move_fg:
+            (p_vd,) = args
+            _k, (_s, d) = self.ptr_objects[p_vd.value]
+            for v in self.views:
+                if v.hwnd == self.foreground_hwnd:
+                    v.desktop_id = d.uid
+                    break
+            self.current_index = self.desktops.index(d)
+            return S_OK
+
+        if schema.slot_move_desktop is not None and slot == schema.slot_move_desktop:
+            if schema.move_desktop_takes_hwnd:
+                assert len(args) == 3 and args[1] == 0
+                p_vd, _hwnd, new_idx = args
+            else:
+                assert len(args) == 2
+                p_vd, new_idx = args
+            _k, (_s, d) = self.ptr_objects[p_vd.value]
+            assert 0 <= new_idx < len(self.desktops)
+            self.desktops.remove(d)
+            self.desktops.insert(new_idx, d)
             return S_OK
 
         if slot == schema.slot_get_desktops:
@@ -474,7 +562,10 @@ class _FakeShellHarness:
         if slot == GT_VIEW_GET_THUMBNAIL_WINDOW:
             if self.fail_thumbnail_hr is not None:
                 return _signed_hr(self.fail_thumbnail_hr)
-            args[0]._obj.value = None if self.return_null_thumbnail else view.hwnd
+            if self.return_null_thumbnail or view.hwnd in self.null_thumbnail_hwnds:
+                args[0]._obj.value = None
+            else:
+                args[0]._obj.value = view.hwnd
             return S_OK
         if slot == GT_VIEW_GET_AUMID:
             if view.aumid is None:
@@ -538,6 +629,13 @@ def _patch_harness(monkeypatch, harness: _FakeShellHarness) -> None:
                 return 1
             return 1 if any(v.hwnd == hwnd for v in harness.views) else 0
 
+        def GetForegroundWindow(self) -> int:
+            return harness.foreground_hwnd
+
+        def GetAncestor(self, hwnd: int, flags: int) -> int:
+            assert flags == 3
+            return harness.root_owner_map.get(hwnd, hwnd)
+
     class _FakeOle32:
         def CoTaskMemFree(self, ptr) -> None:
             harness.free_cotaskmem(ptr)
@@ -546,8 +644,10 @@ def _patch_harness(monkeypatch, harness: _FakeShellHarness) -> None:
         harness.title_lookups.append(hwnd)
         return next((v.title for v in harness.views if v.hwnd == hwnd), "")
 
-    monkeypatch.setattr(desktop_mod, "user32", _FakeUser32())
-    monkeypatch.setattr(pinning_mod, "user32", _FakeUser32())
+    fake_user32 = _FakeUser32()
+    monkeypatch.setattr(desktop_mod, "user32", fake_user32)
+    monkeypatch.setattr(pinning_mod, "user32", fake_user32)
+    monkeypatch.setattr(win32_mod, "user32", fake_user32)
     monkeypatch.setattr(pinning_mod, "get_window_title", _get_title)
     monkeypatch.setattr(views_mod, "ole32", _FakeOle32())
 
@@ -1229,6 +1329,308 @@ def test_direct_pin_checks_skip_window_view_and_align_aumid_less_windows(monkeyp
         winvda.is_window_pinned(0x8001, _backend=backend)
     with pytest.raises(ShellUnavailableError):
         winvda.is_app_pinned(0x8001, _backend=backend)
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_window_enumeration_desktop_windows_and_pinned_windows(monkeypatch):
+    """Issue #9: enumerate all, pinned, and per-desktop windows in a single ComSession."""
+    d1, d2 = uuid4(), uuid4()
+    w1 = _FakeViewState(hwnd=0x9001, title="Editor", aumid="App.Editor", desktop_id=d1)
+    w2 = _FakeViewState(hwnd=0x9002, title="Browser", aumid="App.Browser", desktop_id=d2)
+    w3 = _FakeViewState(hwnd=0x9003, title="Sticky", aumid=None, desktop_id=d1, is_pinned=True)
+    w4 = _FakeViewState(hwnd=0x9004, title="PinnedApp", aumid="App.Sticky", desktop_id=d2)
+    w_null_thumb = _FakeViewState(hwnd=0x9005, title="NoThumb", aumid="App.NoThumb", desktop_id=d1)
+    # Duplicate HWND in z-order must be deduplicated
+    w1_dup = _FakeViewState(hwnd=0x9001, title="EditorDup", aumid="App.Editor", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Work"), _FakeDesktopState(d2, "Web")],
+        views=[w1, w2, w3, w4, w_null_thumb, w1_dup],
+        pinned_app_ids={"App.Sticky"},
+        null_thumbnail_hwnds={0x9005},
+    )
+    _patch_harness(monkeypatch, harness)
+
+    views = ComViewService()
+    pin_backend = ComPinningBackend(session_factory=harness.make_session, view_service=views)
+    desk_backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+        view_service=views,
+        pinning_backend=pin_backend,
+    )
+
+    sessions_before = harness.session_count
+    all_wins = winvda.get_windows(_backend=pin_backend)
+    assert [w.hwnd for w in all_wins] == [0x9001, 0x9002, 0x9003, 0x9004]
+    assert harness.session_count == sessions_before + 1
+
+    sessions_before = harness.session_count
+    pinned_wins = winvda.get_pinned_windows(_backend=pin_backend)
+    assert [w.hwnd for w in pinned_wins] == [0x9003, 0x9004]
+    assert harness.session_count == sessions_before + 1
+
+    sessions_before = harness.session_count
+    d1_only = winvda.get_desktop_windows("Work", _backend=desk_backend)
+    assert [w.hwnd for w in d1_only] == [0x9001]
+    assert harness.session_count == sessions_before + 1
+
+    sessions_before = harness.session_count
+    d1_with_pinned = winvda.get_desktop_windows(d1, include_pinned=True, _backend=desk_backend)
+    assert [w.hwnd for w in d1_with_pinned] == [0x9001, 0x9003, 0x9004]
+    assert harness.session_count == sessions_before + 1
+
+    with pytest.raises(DesktopNotFoundError):
+        winvda.get_desktop_windows(uuid4(), _backend=desk_backend)
+
+    harness.fail_avc_hr = RPC_S_SERVER_UNAVAILABLE
+    with pytest.raises(ShellUnavailableError):
+        winvda.get_windows(_backend=pin_backend)
+    with pytest.raises(ShellUnavailableError):
+        winvda.get_pinned_windows(_backend=pin_backend)
+    with pytest.raises(ShellUnavailableError):
+        winvda.get_desktop_windows(d1, _backend=desk_backend)
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+def test_batch_pin_unpin_and_move_windows_atomic_and_root_owner(monkeypatch):
+    """Issue #9: batch operations use a single session, pre-resolve atomically, and support root_owner."""
+    d1, d2 = uuid4(), uuid4()
+    w1 = _FakeViewState(hwnd=0xA001, title="One", aumid="App.One", desktop_id=d1)
+    w2 = _FakeViewState(hwnd=0xA002, title="Two", aumid="App.Two", desktop_id=d1)
+    non_view = 0xA099
+    popup_of_w1 = 0xA101
+    harness = _FakeShellHarness(
+        active_schema=GT_WIN11_26100,
+        desktops=[_FakeDesktopState(d1, "Main"), _FakeDesktopState(d2, "Target")],
+        views=[w1, w2],
+        valid_non_view_hwnds={non_view, popup_of_w1},
+        root_owner_map={popup_of_w1: 0xA001},
+    )
+    _patch_harness(monkeypatch, harness)
+
+    views = ComViewService()
+    pin_backend = ComPinningBackend(session_factory=harness.make_session, view_service=views)
+    desk_backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (26100, 0),
+        view_service=views,
+        pinning_backend=pin_backend,
+    )
+
+    # Empty batch returns 0 without opening a COM session
+    assert winvda.pin_windows([], _backend=pin_backend) == 0
+    assert winvda.unpin_windows([], _backend=pin_backend) == 0
+    assert winvda.move_windows_to_desktop([], d2, _backend=desk_backend) == 0
+    assert harness.session_count == 0
+
+    # Non-int / bool fails fast before opening COM
+    with pytest.raises(TypeError):
+        winvda.pin_windows([True], _backend=pin_backend)  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        winvda.move_windows_to_desktop([True], d2, _backend=desk_backend)  # type: ignore[list-item]
+    assert harness.session_count == 0
+
+    # Atomic pre-resolution: valid w1 followed by non-view HWND must NOT pin/move w1
+    with pytest.raises(WindowNotFoundError):
+        winvda.pin_windows([0xA001, non_view], _backend=pin_backend)
+    assert w1.is_pinned is False
+    with pytest.raises(WindowNotFoundError):
+        winvda.move_windows_to_desktop([0xA001, non_view], d2, _backend=desk_backend)
+    assert w1.desktop_id == d1
+
+    # root_owner deduplicates popup_of_w1 -> w1 in a single session
+    sessions_before = harness.session_count
+    assert winvda.pin_windows([popup_of_w1, 0xA001, 0xA002], root_owner=True, _backend=pin_backend) == 2
+    assert harness.session_count == sessions_before + 1
+    assert w1.is_pinned is True and w2.is_pinned is True
+
+    sessions_before = harness.session_count
+    assert winvda.unpin_windows([0xA001, 0xDEAD, non_view, 0xA002], ignore_missing=True, _backend=pin_backend) == 2
+    assert harness.session_count == sessions_before + 1
+    assert w1.is_pinned is False and w2.is_pinned is False
+
+    sessions_before = harness.session_count
+    assert (
+        winvda.move_windows_to_desktop(
+            [popup_of_w1, 0xDEAD, non_view, 0xA002],
+            "Target",
+            ignore_missing=True,
+            root_owner=True,
+            _backend=desk_backend,
+        )
+        == 2
+    )
+    assert harness.session_count == sessions_before + 1
+    assert w1.desktop_id == d2 and w2.desktop_id == d2
+
+    # ignore_missing=True must never mask ShellUnavailableError
+    harness.fail_avc_hr = RPC_S_SERVER_UNAVAILABLE
+    with pytest.raises(ShellUnavailableError):
+        winvda.pin_windows([0xA001], ignore_missing=True, _backend=pin_backend)
+    with pytest.raises(ShellUnavailableError):
+        winvda.move_windows_to_desktop([0xA001], d1, ignore_missing=True, _backend=desk_backend)
+
+    # Unexpected E_ACCESSDENIED must also propagate
+    harness.fail_avc_hr = E_ACCESSDENIED
+    with pytest.raises(VdaComError) as exc_info:
+        winvda.pin_windows([0xA001], ignore_missing=True, _backend=pin_backend)
+    assert exc_info.value.hresult == E_ACCESSDENIED
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+@pytest.mark.parametrize(
+    ("schema", "build", "ubr"),
+    [
+        (GT_WIN10_V1, 18363, 0),
+        (GT_WIN10_V2, 19045, 0),
+        (GT_WIN11_22000, 22000, 1000),
+        (GT_WIN11_22621, 22621, 2215),
+        (GT_WIN11_22631, 22631, 2861),
+        (GT_WIN11_26100, 26100, 100),
+    ],
+)
+def test_switch_adjacent_desktop_and_can_move_window_across_all_builds(monkeypatch, schema, build, ubr):
+    d1, d2, d3 = uuid4(), uuid4(), uuid4()
+    movable = _FakeViewState(hwnd=0xB001, title="Movable", aumid="App.Movable", desktop_id=d1)
+    locked = _FakeViewState(hwnd=0xB002, title="Locked", aumid="App.Locked", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=schema,
+        desktops=[_FakeDesktopState(d1, "One"), _FakeDesktopState(d2, "Two"), _FakeDesktopState(d3, "Three")],
+        views=[movable, locked],
+        current_index=0,
+        non_movable_hwnds={0xB002},
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (build, ubr),
+    )
+
+    # Validation fails fast before opening COM
+    with pytest.raises(TypeError):
+        backend.switch_adjacent_desktop(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        backend.switch_adjacent_desktop("up")  # type: ignore[arg-type]
+    assert harness.session_count == 0
+
+    # Boundary left without wrap raises DesktopNotFoundError
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_adjacent_desktop("left")
+
+    # Wrap left lands on last desktop
+    wrapped_left = backend.switch_adjacent_desktop("left", wrap=True)
+    assert wrapped_left.id == d3
+    assert harness.current_index == 2
+
+    # Wrap right lands on first desktop
+    wrapped_right = backend.switch_adjacent_desktop("right", wrap=True)
+    assert wrapped_right.id == d1
+    assert harness.current_index == 0
+
+    # Regular right step uses build-specific GetAdjacentDesktop slot
+    harness.vdm_slots_called.clear()
+    stepped = backend.switch_adjacent_desktop("right")
+    assert stepped.id == d2
+    assert schema.slot_get_adjacent in harness.vdm_slots_called
+
+    # can_move_window works across all schemas
+    assert backend.can_move_window(0xB001) is True
+    assert backend.can_move_window(0xB002) is False
+    with pytest.raises(WindowNotFoundError):
+        backend.can_move_window(0xDEAD)
+
+    # Unexpected GetAdjacentDesktop error must propagate as VdaComError
+    harness.fail_adjacent_hr = E_ACCESSDENIED
+    with pytest.raises(VdaComError) as exc_info:
+        backend.switch_adjacent_desktop("left", wrap=True)
+    assert exc_info.value.hresult == E_ACCESSDENIED
+
+    harness.fail_adjacent_hr = RPC_S_SERVER_UNAVAILABLE
+    with pytest.raises(ShellUnavailableError):
+        backend.switch_adjacent_desktop("left", wrap=True)
+
+    assert harness.alive_ptrs == {}
+    assert harness.alive_cotaskmem == {}
+
+
+@pytest.mark.parametrize(
+    ("schema", "build", "ubr"),
+    [
+        (GT_WIN10_V1, 18363, 0),
+        (GT_WIN10_V2, 19045, 0),
+        (GT_WIN11_22000, 22000, 1000),
+        (GT_WIN11_22621, 22621, 2215),
+        (GT_WIN11_22631, 22631, 2861),
+        (GT_WIN11_26100, 26100, 100),
+    ],
+)
+def test_move_desktop_and_switch_and_move_window_across_all_builds(monkeypatch, schema, build, ubr):
+    d1, d2, d3 = uuid4(), uuid4(), uuid4()
+    w1 = _FakeViewState(hwnd=0xC001, title="Active", aumid="App.Active", desktop_id=d1)
+    w2 = _FakeViewState(hwnd=0xC002, title="Bg", aumid="App.Bg", desktop_id=d1)
+    harness = _FakeShellHarness(
+        active_schema=schema,
+        desktops=[_FakeDesktopState(d1, "One"), _FakeDesktopState(d2, "Two"), _FakeDesktopState(d3, "Three")],
+        views=[w1, w2],
+        current_index=0,
+        foreground_hwnd=0xC001,
+    )
+    _patch_harness(monkeypatch, harness)
+
+    backend = ComDesktopBackend(
+        session_factory=harness.make_session,
+        version_provider=lambda: (build, ubr),
+    )
+
+    # Fail-fast index validation before COM
+    with pytest.raises(TypeError):
+        backend.move_desktop(1, True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        backend.move_desktop(1, 0)
+    assert harness.session_count == 0
+
+    if schema.slot_move_desktop is None:
+        with pytest.raises(UnsupportedBuildError):
+            backend.move_desktop(d3, 1)
+    else:
+        with pytest.raises(ValueError, match="out of range"):
+            backend.move_desktop(d3, 99)
+        backend.move_desktop(d3, 1)
+        assert [d.id for d in backend.get_desktops()] == [d3, d1, d2]
+
+    # switch_and_move_window on foreground window uses slot 10 ONLY on Build 26100+
+    harness.vdm_slots_called.clear()
+    backend.switch_and_move_window(0xC001, d2)
+    assert w1.desktop_id == d2
+    assert harness.desktops[harness.current_index].uid == d2
+    if schema.slot_switch_move_fg is not None:
+        assert schema.slot_switch_move_fg in harness.vdm_slots_called
+    else:
+        assert schema.slot_move_view in harness.vdm_slots_called
+        assert schema.slot_switch in harness.vdm_slots_called
+
+    # Non-foreground window ALWAYS uses MoveViewToDesktop + SwitchDesktop (never slot 10)
+    harness.vdm_slots_called.clear()
+    backend.switch_and_move_window(0xC002, d1)
+    assert w2.desktop_id == d1
+    assert harness.desktops[harness.current_index].uid == d1
+    if schema.slot_switch_move_fg is not None:
+        assert schema.slot_switch_move_fg not in harness.vdm_slots_called
+    assert schema.slot_move_view in harness.vdm_slots_called
+    assert schema.slot_switch in harness.vdm_slots_called
+
+    with pytest.raises(WindowNotFoundError):
+        backend.switch_and_move_window(0xDEAD, d1)
+    with pytest.raises(DesktopNotFoundError):
+        backend.switch_and_move_window(0xC001, uuid4())
 
     assert harness.alive_ptrs == {}
     assert harness.alive_cotaskmem == {}
