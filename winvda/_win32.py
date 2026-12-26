@@ -31,7 +31,11 @@ E_FAIL = 0x80004005
 E_ACCESSDENIED = 0x80070005
 E_ELEMENTNOTFOUND = 0x80070490
 TYPE_E_ELEMENTNOTFOUND = 0x8002802B
+TYPE_E_OUTOFBOUNDS = 0x80028CA1
 REGDB_E_CLASSNOTREG = 0x80040154
+
+# Win32 GetAncestor flags
+GA_ROOTOWNER = 3
 CO_E_SERVER_EXEC_FAILURE = 0x80080005
 RPC_E_CHANGED_MODE = 0x80010106
 RPC_E_DISCONNECTED = 0x80010108
@@ -127,6 +131,9 @@ def _load_win32_libraries(windll: Any) -> Tuple[Any, Any, Any, Any, Any, Any]:
 
     _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = wintypes.HWND
+
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
 
     # Windows Runtime String APIs
     get_buf = getattr(_combase, "WindowsGetStringRawBuffer", None)
@@ -278,7 +285,25 @@ def get_window_title(hwnd: int) -> str:
     return buf.value
 
 
-def get_foreground_window() -> int:
-    """Retrieve handle to active foreground window via Win32 GetForegroundWindow."""
+def get_root_owner_window(hwnd: int) -> int:
+    """Resolve the root owner window handle via Win32 GetAncestor(GA_ROOTOWNER)."""
+    if not hwnd:
+        return 0
+    root = user32.GetAncestor(hwnd, GA_ROOTOWNER)
+    return int(root) if root else 0
+
+
+def get_foreground_window(root_owner: bool = False) -> int:
+    """Retrieve handle to active foreground window via Win32 GetForegroundWindow.
+
+    When root_owner is True, normalizes owned dialogs and popups to their
+    GA_ROOTOWNER ancestor window when available.
+    """
     hwnd = user32.GetForegroundWindow()
-    return int(hwnd) if hwnd else 0
+    if not hwnd:
+        return 0
+    hwnd_int = int(hwnd)
+    if root_owner:
+        root = user32.GetAncestor(hwnd_int, GA_ROOTOWNER)
+        return int(root) if root else hwnd_int
+    return hwnd_int

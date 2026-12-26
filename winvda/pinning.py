@@ -12,7 +12,7 @@ It implements the native Task View execution path discovered in twinui.pcshell.d
 3. Desktop switch synchronization via sync_pinned_apps().
 """
 
-from typing import Optional
+from typing import Iterable, List, Optional
 
 from winvda._backends import (
     ComPinningBackend,
@@ -92,16 +92,60 @@ def sync_pinned_apps(*, _backend: Optional[PinningBackend] = None) -> int:
     return _get_backend(_backend).sync_pinned_apps()
 
 
+def get_windows(*, _backend: Optional[PinningBackend] = None) -> List[WindowView]:
+    """Enumerate all managed shell windows in z-order."""
+    return _get_backend(_backend).get_windows()
+
+
+def get_pinned_windows(*, _backend: Optional[PinningBackend] = None) -> List[WindowView]:
+    """Enumerate all pinned shell windows (view-pinned or app-pinned)."""
+    return _get_backend(_backend).get_pinned_windows()
+
+
+def pin_windows(
+    hwnds: Iterable[int],
+    *,
+    ignore_missing: bool = False,
+    root_owner: bool = False,
+    _backend: Optional[PinningBackend] = None,
+) -> int:
+    """Pin multiple top-level windows to all desktops in a single COM session."""
+    return _get_backend(_backend).pin_windows(
+        hwnds,
+        ignore_missing=ignore_missing,
+        root_owner=root_owner,
+    )
+
+
+def unpin_windows(
+    hwnds: Iterable[int],
+    *,
+    ignore_missing: bool = False,
+    root_owner: bool = False,
+    _backend: Optional[PinningBackend] = None,
+) -> int:
+    """Unpin multiple top-level windows from all desktops in a single COM session."""
+    return _get_backend(_backend).unpin_windows(
+        hwnds,
+        ignore_missing=ignore_missing,
+        root_owner=root_owner,
+    )
+
+
 __all__ = [
+    "get_pinned_windows",
     "get_window_view",
+    "get_windows",
     "is_app_pinned",
     "is_window_pinned",
     "normalize_base_app_id",
     "pin_app",
     "pin_window",
+    "pin_windows",
     "sync_pinned_apps",
     "toggle_pin_app",
     "toggle_pin_window",
     "unpin_app",
     "unpin_window",
+    "unpin_windows",
 ]

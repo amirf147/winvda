@@ -63,32 +63,60 @@ winvda.pin_window(hwnd)
 
 # 5. Pin an entire application (including multi-window / XAML Island instances)
 winvda.pin_app(hwnd)
+
+# 6. Enumerate windows and run single-session batch group operations
+windows = winvda.get_desktop_windows(current.id)
+winvda.pin_windows([w.hwnd for w in windows], ignore_missing=True)
+winvda.move_windows_to_desktop([w.hwnd for w in windows], 2, root_owner=True)
+
+# 7. Navigate adjacent desktops, reorder desktops, and follow moved windows
+winvda.switch_adjacent_desktop("right", wrap=True)
+winvda.move_desktop(2, 1)
+if winvda.can_move_window(hwnd):
+    winvda.switch_and_move_window(hwnd, 2)
 ```
 
 ---
 
 ## Command Line Interface (CLI)
 
-`winvda` includes a diagnostic and automation CLI, callable directly as `winvda` or via `python -m winvda`:
+`winvda` includes a diagnostic and automation CLI, callable directly as `winvda` or via `python -m winvda`. All subcommands accept `--json` for machine-readable output:
 
 ```powershell
-# List all desktops and active state
+# List all desktops and active state (or add --json)
 winvda list
+winvda list --json
 
-# Switch to desktop 3
+# Switch to desktop 3, or step left/right with optional wrap-around
 winvda switch 3
+winvda switch-adjacent right --wrap
 
-# Pin active foreground window (used by background hotkey daemons / shortcuts)
+# Reorder desktop 3 to position 1
+winvda move-desktop 3 1
+
+# Enumerate shell windows, pinned windows, or windows on a specific desktop
+winvda windows
+winvda windows --pinned
+winvda windows --desktop 2 --include-pinned --json
+
+# Inspect active foreground window (with optional GA_ROOTOWNER normalization)
+winvda inspect --root-owner --json
+
+# Move a window, follow it, or query whether it can move across desktops
+winvda move-window 2 --hwnd 0x1a2b3c
+winvda switch-move 2 --root-owner
+winvda can-move --hwnd 0x1a2b3c
+
+# Pin, unpin, or toggle active foreground window or application
 winvda pin-window
-
-# Pin specific window by HWND (used by scripts / tiling window managers)
-winvda pin-window --hwnd 0x1a2b3c
-
-# Wait 2 seconds before capturing foreground window (for interactive terminal use)
-winvda pin-window --delay 2
-
-# Pin active application across all desktops
+winvda toggle-pin-window --delay 2
 winvda pin-app
+winvda toggle-pin-app --hwnd 0x1a2b3c
+
+# Single-session batch window group operations
+winvda pin-windows 0x1001 0x1002 --ignore-missing --root-owner
+winvda unpin-windows 0x1001 0x1002
+winvda move-windows 2 0x1001 0x1002 --ignore-missing
 ```
 
 ---

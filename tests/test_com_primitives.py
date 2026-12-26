@@ -22,6 +22,7 @@ from winvda._win32 import (
     E_FAIL,
     E_NOINTERFACE,
     E_POINTER,
+    GA_ROOTOWNER,
     RPC_E_CHANGED_MODE,
     RPC_S_SERVER_UNAVAILABLE,
     S_FALSE,
@@ -32,6 +33,7 @@ from winvda._win32 import (
     create_hstring,
     delete_hstring,
     get_foreground_window,
+    get_root_owner_window,
     read_hstring,
     user32,
 )
@@ -96,6 +98,35 @@ def test_win32_64bit_hwnd_and_foreground_window_int(monkeypatch):
     fg = get_foreground_window()
     assert fg == 0
     assert isinstance(fg, int)
+    assert get_foreground_window(root_owner=True) == 0
+
+
+def test_get_root_owner_and_foreground_normalization(monkeypatch):
+    calls = []
+
+    class _FakeUser32:
+        def __init__(self, fg, ancestor):
+            self._fg = fg
+            self._ancestor = ancestor
+
+        def GetForegroundWindow(self):
+            return self._fg
+
+        def GetAncestor(self, hwnd, flags):
+            calls.append((hwnd, flags))
+            return self._ancestor
+
+    monkeypatch.setattr(win32_mod, "user32", _FakeUser32(fg=0x2002, ancestor=0x1001))
+    assert get_root_owner_window(0) == 0
+    assert get_root_owner_window(0x2002) == 0x1001
+    assert get_foreground_window() == 0x2002
+    assert get_foreground_window(root_owner=True) == 0x1001
+    assert all(flag == GA_ROOTOWNER for _hwnd, flag in calls)
+
+    # When GetAncestor returns NULL/None, get_foreground_window(root_owner=True) falls back to fg HWND
+    monkeypatch.setattr(win32_mod, "user32", _FakeUser32(fg=0x2002, ancestor=None))
+    assert get_root_owner_window(0x2002) == 0
+    assert get_foreground_window(root_owner=True) == 0x2002
 
 
 class _FakeOle32:
@@ -249,6 +280,8 @@ def test_non_windows_win32_guards_raise_unsupported_build_error(monkeypatch):
         fake_user32.IsWindow(1)
     with pytest.raises(UnsupportedBuildError):
         fake_user32.GetForegroundWindow()
+    with pytest.raises(UnsupportedBuildError):
+        fake_user32.GetAncestor(1, GA_ROOTOWNER)
 
     monkeypatch.setattr(win32_mod, "combase", fake_combase)
     with pytest.raises(UnsupportedBuildError):
@@ -280,7 +313,19 @@ import winvda
 calls = [
     lambda: winvda.get_desktops(),
     lambda: winvda.get_current_desktop(),
+    lambda: winvda.switch_adjacent_desktop("right"),
+    lambda: winvda.move_desktop(1, 1),
+    lambda: winvda.can_move_window(1),
+    lambda: winvda.switch_and_move_window(1, 1),
+    lambda: winvda.get_desktop_windows(1),
+    lambda: winvda.get_windows(),
+    lambda: winvda.get_pinned_windows(),
+    lambda: winvda.pin_windows([1]),
+    lambda: winvda.unpin_windows([1]),
+    lambda: winvda.move_windows_to_desktop([1], 1),
     lambda: winvda.get_foreground_window(),
+    lambda: winvda.get_foreground_window(root_owner=True),
+    lambda: winvda.get_root_owner_window(1),
     lambda: winvda.pin_window(1),
     lambda: winvda.unpin_window(1),
     lambda: winvda.toggle_pin_window(1),
@@ -324,14 +369,24 @@ def test_dead_stubs_removed_and_public_api_preserved():
         "get_desktops",
         "get_current_desktop",
         "switch_desktop",
+        "switch_adjacent_desktop",
         "create_desktop",
         "remove_desktop",
+        "move_desktop",
         "set_desktop_name",
+        "can_move_window",
         "move_window_to_desktop",
+        "move_windows_to_desktop",
+        "switch_and_move_window",
+        "get_desktop_windows",
+        "get_windows",
+        "get_pinned_windows",
         "get_window_view",
         "is_window_pinned",
         "pin_window",
+        "pin_windows",
         "unpin_window",
+        "unpin_windows",
         "toggle_pin_window",
         "is_app_pinned",
         "pin_app",
@@ -340,6 +395,7 @@ def test_dead_stubs_removed_and_public_api_preserved():
         "sync_pinned_apps",
         "normalize_base_app_id",
         "get_foreground_window",
+        "get_root_owner_window",
     }
     for name in expected_public_apis:
         assert name in winvda.__all__
