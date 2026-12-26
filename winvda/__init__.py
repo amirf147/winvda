@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Amir Farhadi
 """winvda - Hardened, zero-cached-state Virtual Desktop engine for Windows 10 and 11."""
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __author__ = "Amir Farhadi"
 __license__ = "Apache-2.0"
 
